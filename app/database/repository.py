@@ -38,6 +38,8 @@ from app.database.records import (
     InstructionRecord,
     InstructionResult,
     StopResult,
+    ConversationMessageRecord,
+    ConversationRecord,
     TaskEventRecord,
     TaskRecord,
     TaskStateRecords,
@@ -45,7 +47,7 @@ from app.database.records import (
 
 _TASK_COLUMNS = (
     "id, original_prompt, status, instruction_seq, generation_version, "
-    "committed_answer, stop_requested, created_at, updated_at"
+    "committed_answer, stop_requested, created_at, updated_at, conversation_id"
 )
 _INSTRUCTION_COLUMNS = (
     "id, task_id, sequence_no, content, kind, client_instruction_id, created_at"
@@ -53,6 +55,9 @@ _INSTRUCTION_COLUMNS = (
 _GENERATION_COLUMNS = (
     "task_id, version, base_instruction_seq, status, draft_text, error_code, "
     "error_message, started_at, completed_at, created_at"
+)
+_CONVERSATION_MESSAGE_COLUMNS = (
+    "id, conversation_id, task_id, role, content, sequence_no, created_at"
 )
 
 _GENERATION_TERMINAL_EVENTS: dict[GenerationStatus, TaskEventType] = {
@@ -80,6 +85,7 @@ class Repository:
         status: TaskStatus = TaskStatus.IDLE,
         task_id: str | None = None,
         now: str | None = None,
+        conversation_id: str | None = None,
     ) -> TaskRecord:
         if not prompt.strip():
             raise ValueError("prompt must not be blank")
@@ -99,6 +105,7 @@ class Repository:
             stop_requested=status is TaskStatus.STOPPED,
             created_at=timestamp,
             updated_at=timestamp,
+            conversation_id=conversation_id,
         )
 
         async with self._db.transaction() as conn:
@@ -118,6 +125,7 @@ class Repository:
         *,
         task_id: str | None = None,
         now: str | None = None,
+        conversation_id: str | None = None,
     ) -> tuple[TaskRecord, GenerationRecord]:
         """Create the task and its first generation in one transaction.
 
@@ -139,6 +147,7 @@ class Repository:
             stop_requested=False,
             created_at=timestamp,
             updated_at=timestamp,
+            conversation_id=conversation_id,
         )
         generation = GenerationRecord(
             task_id=new_id,
@@ -156,6 +165,34 @@ class Repository:
         async with self._db.transaction() as conn:
             await self._insert_task_row(conn, task)
             await self._insert_generation_row(conn, generation)
+            if conversation_id is not None:
+                # Insert the user turn before generation can commit so message
+                # ordering stays correct even with a very fast provider.
+                cursor = await conn.execute(
+                    "SELECT COALESCE(MAX(sequence_no), 0) + 1 AS next_seq "
+                    "FROM conversation_messages WHERE conversation_id = ?",
+                    (conversation_id,),
+                )
+                row = await cursor.fetchone()
+                await cursor.close()
+                sequence_no = int(row["next_seq"]) if row else 1
+                await conn.execute(
+                    "INSERT INTO conversation_messages "
+                    "(id, conversation_id, task_id, role, content, sequence_no, created_at) "
+                    "VALUES (?, ?, ?, 'user', ?, ?, ?)",
+                    (
+                        str(uuid.uuid4()),
+                        conversation_id,
+                        new_id,
+                        prompt,
+                        sequence_no,
+                        timestamp,
+                    ),
+                )
+                await conn.execute(
+                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                    (timestamp, conversation_id),
+                )
             await self._insert_event(
                 conn,
                 new_id,
@@ -885,6 +922,41 @@ class Repository:
                 # the generation row is not left falsely completed.
                 raise StaleGenerationError(task_id, version)
 
+            if task.conversation_id is not None:
+                cursor = await conn.execute(
+                    "SELECT 1 FROM conversation_messages "
+                    "WHERE conversation_id = ? AND task_id = ? AND role = 'assistant' LIMIT 1",
+                    (task.conversation_id, task_id),
+                )
+                exists = await cursor.fetchone()
+                await cursor.close()
+                if exists is None:
+                    cursor = await conn.execute(
+                        "SELECT COALESCE(MAX(sequence_no), 0) + 1 AS next_seq "
+                        "FROM conversation_messages WHERE conversation_id = ?",
+                        (task.conversation_id,),
+                    )
+                    row = await cursor.fetchone()
+                    await cursor.close()
+                    sequence_no = int(row["next_seq"]) if row else 1
+                    await conn.execute(
+                        "INSERT INTO conversation_messages "
+                        "(id, conversation_id, task_id, role, content, sequence_no, created_at) "
+                        "VALUES (?, ?, ?, 'assistant', ?, ?, ?)",
+                        (
+                            str(uuid.uuid4()),
+                            task.conversation_id,
+                            task_id,
+                            answer,
+                            sequence_no,
+                            timestamp,
+                        ),
+                    )
+                    await conn.execute(
+                        "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                        (timestamp, task.conversation_id),
+                    )
+
             await self._insert_event(
                 conn,
                 task_id,
@@ -1095,12 +1167,232 @@ class Repository:
         await cursor.close()
         return GenerationRecord.from_row(row) if row else None
 
+    # ------------------------------------------------------------------
+    # Conversations
+    # ------------------------------------------------------------------
+    async def create_conversation(
+        self,
+        *,
+        title: str = "New chat",
+        conversation_id: str | None = None,
+        now: str | None = None,
+    ) -> ConversationRecord:
+        new_id = conversation_id or str(uuid.uuid4())
+        timestamp = now or utc_now_iso()
+        conversation = ConversationRecord(
+            id=new_id,
+            title=title.strip() or "New chat",
+            created_at=timestamp,
+            updated_at=timestamp,
+        )
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO conversations (id, title, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    conversation.id,
+                    conversation.title,
+                    conversation.created_at,
+                    conversation.updated_at,
+                ),
+            )
+        return conversation
+
+    async def get_conversation(
+        self, conversation_id: str
+    ) -> ConversationRecord | None:
+        async with self._db.read() as conn:
+            cursor = await conn.execute(
+                "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?",
+                (conversation_id,),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+        return ConversationRecord.from_row(row) if row else None
+
+    async def list_conversations(self, *, limit: int = 100) -> tuple[ConversationRecord, ...]:
+        async with self._db.read() as conn:
+            cursor = await conn.execute(
+                "SELECT id, title, created_at, updated_at FROM conversations "
+                "ORDER BY updated_at DESC, created_at DESC LIMIT ?",
+                (limit,),
+            )
+            rows = await cursor.fetchall()
+            await cursor.close()
+        return tuple(ConversationRecord.from_row(row) for row in rows)
+
+    async def list_conversation_messages(
+        self, conversation_id: str
+    ) -> tuple[ConversationMessageRecord, ...]:
+        async with self._db.read() as conn:
+            cursor = await conn.execute(
+                f"SELECT {_CONVERSATION_MESSAGE_COLUMNS} FROM conversation_messages "
+                "WHERE conversation_id = ? ORDER BY sequence_no ASC",
+                (conversation_id,),
+            )
+            rows = await cursor.fetchall()
+            await cursor.close()
+        return tuple(ConversationMessageRecord.from_row(row) for row in rows)
+
+    async def add_conversation_message(
+        self,
+        conversation_id: str,
+        *,
+        role: str,
+        content: str,
+        task_id: str | None = None,
+        message_id: str | None = None,
+        now: str | None = None,
+    ) -> ConversationMessageRecord:
+        if role not in {"user", "assistant"}:
+            raise ValueError("role must be user or assistant")
+        timestamp = now or utc_now_iso()
+        new_id = message_id or str(uuid.uuid4())
+        async with self._db.transaction() as conn:
+            cursor = await conn.execute(
+                "SELECT COALESCE(MAX(sequence_no), 0) + 1 AS next_seq "
+                "FROM conversation_messages WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            sequence_no = int(row["next_seq"]) if row else 1
+            await conn.execute(
+                "INSERT INTO conversation_messages "
+                "(id, conversation_id, task_id, role, content, sequence_no, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    new_id,
+                    conversation_id,
+                    task_id,
+                    role,
+                    content,
+                    sequence_no,
+                    timestamp,
+                ),
+            )
+            await conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (timestamp, conversation_id),
+            )
+        return ConversationMessageRecord(
+            id=new_id,
+            conversation_id=conversation_id,
+            task_id=task_id,
+            role=role,
+            content=content,
+            sequence_no=sequence_no,
+            created_at=timestamp,
+        )
+
+    async def add_conversation_message_if_missing(
+        self,
+        conversation_id: str,
+        *,
+        role: str,
+        content: str,
+        task_id: str | None = None,
+    ) -> ConversationMessageRecord | None:
+        """Idempotently add a message for a task/assistant turn.
+
+        Used when committing a generation so a retried or duplicate completion
+        cannot create two assistant messages for the same task.
+        """
+        if role not in {"user", "assistant"}:
+            raise ValueError("role must be user or assistant")
+        timestamp = utc_now_iso()
+        async with self._db.transaction() as conn:
+            if task_id is not None:
+                cursor = await conn.execute(
+                    "SELECT id FROM conversation_messages "
+                    "WHERE conversation_id = ? AND task_id = ? AND role = ? LIMIT 1",
+                    (conversation_id, task_id, role),
+                )
+                existing = await cursor.fetchone()
+                await cursor.close()
+                if existing is not None:
+                    return None
+            cursor = await conn.execute(
+                "SELECT COALESCE(MAX(sequence_no), 0) + 1 AS next_seq "
+                "FROM conversation_messages WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            sequence_no = int(row["next_seq"]) if row else 1
+            new_id = str(uuid.uuid4())
+            await conn.execute(
+                "INSERT INTO conversation_messages "
+                "(id, conversation_id, task_id, role, content, sequence_no, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    new_id,
+                    conversation_id,
+                    task_id,
+                    role,
+                    content,
+                    sequence_no,
+                    timestamp,
+                ),
+            )
+            await conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (timestamp, conversation_id),
+            )
+        return ConversationMessageRecord(
+            id=new_id,
+            conversation_id=conversation_id,
+            task_id=task_id,
+            role=role,
+            content=content,
+            sequence_no=sequence_no,
+            created_at=timestamp,
+        )
+
+    async def update_conversation_title(
+        self, conversation_id: str, title: str, *, now: str | None = None
+    ) -> None:
+        timestamp = now or utc_now_iso()
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                (title.strip() or "New chat", timestamp, conversation_id),
+            )
+
+    async def get_latest_task_for_conversation(
+        self, conversation_id: str
+    ) -> TaskRecord | None:
+        async with self._db.read() as conn:
+            cursor = await conn.execute(
+                f"SELECT {_TASK_COLUMNS} FROM tasks "
+                "WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (conversation_id,),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+        return TaskRecord.from_row(row) if row else None
+
+    async def get_active_task_for_conversation(
+        self, conversation_id: str
+    ) -> TaskRecord | None:
+        async with self._db.read() as conn:
+            cursor = await conn.execute(
+                f"SELECT {_TASK_COLUMNS} FROM tasks "
+                "WHERE conversation_id = ? AND status IN "
+                "('GENERATING', 'UPDATE_PENDING', 'REVISING', 'CANCELLING') "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (conversation_id,),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+        return TaskRecord.from_row(row) if row else None
+
     async def _insert_task_row(
         self, conn: aiosqlite.Connection, task: TaskRecord
     ) -> None:
         await conn.execute(
             f"INSERT INTO tasks ({_TASK_COLUMNS}) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 task.id,
                 task.original_prompt,
@@ -1111,6 +1403,7 @@ class Repository:
                 int(task.stop_requested),
                 task.created_at,
                 task.updated_at,
+                task.conversation_id,
             ),
         )
 

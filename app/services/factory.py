@@ -1,7 +1,7 @@
 """Provider construction.
 
-Phase 2 deliberately supports only the mock provider. The OpenAI adapter is
-implemented in Phase 5 after verifying the installed SDK and streaming API.
+The mock provider remains the default for development and tests. The OpenAI
+provider is selected only when explicitly configured.
 """
 
 from __future__ import annotations
@@ -19,7 +19,21 @@ def create_provider(settings: Settings) -> AIProvider:
             initial_delay_ms=settings.mock_initial_delay_ms,
             failure_after_chunks=settings.mock_failure_after_chunks,
         )
-    raise RuntimeError(
-        "AI_PROVIDER=openai is not implemented in Phase 2. "
-        "Use AI_PROVIDER=mock; the real provider is added in Phase 5."
-    )
+
+    if settings.ai_provider == "openai":
+        from app.services.openai_provider import OpenAIProvider
+
+        api_key = settings.openai_api_key.get_secret_value() if settings.openai_api_key else ""
+        model = (settings.openai_model or "").strip()
+        if not api_key:
+            raise RuntimeError("OPENAI_API_KEY must be set when AI_PROVIDER=openai")
+        if not model:
+            raise RuntimeError("OPENAI_MODEL must be set when AI_PROVIDER=openai")
+        return OpenAIProvider(
+            api_key=api_key,
+            model=model,
+            timeout_seconds=settings.openai_timeout_seconds,
+            max_output_tokens=settings.openai_max_output_tokens,
+        )
+
+    raise RuntimeError(f"Unsupported AI provider: {settings.ai_provider}")

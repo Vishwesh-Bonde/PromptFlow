@@ -24,9 +24,13 @@ class TaskRecord:
     stop_requested: bool
     created_at: str
     updated_at: str
+    conversation_id: str | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "TaskRecord":
+        # sqlite3.Row supports keys(); tolerate old rows without conversation_id.
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
+        conversation_id = row["conversation_id"] if "conversation_id" in keys else None
         return cls(
             id=str(row["id"]),
             original_prompt=str(row["original_prompt"]),
@@ -41,6 +45,7 @@ class TaskRecord:
             stop_requested=bool(row["stop_requested"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
+            conversation_id=str(conversation_id) if conversation_id is not None else None,
         )
 
 
@@ -165,4 +170,44 @@ class TaskStateRecords:
     generation: GenerationRecord | None
     events: tuple[TaskEventRecord, ...]
     previous_generation: GenerationRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationRecord:
+    id: str
+    title: str
+    created_at: str
+    updated_at: str
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> "ConversationRecord":
+        return cls(
+            id=str(row["id"]),
+            title=str(row["title"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationMessageRecord:
+    id: str
+    conversation_id: str
+    task_id: str | None
+    role: str
+    content: str
+    sequence_no: int
+    created_at: str
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> "ConversationMessageRecord":
+        return cls(
+            id=str(row["id"]),
+            conversation_id=str(row["conversation_id"]),
+            task_id=str(row["task_id"]) if row["task_id"] is not None else None,
+            role=str(row["role"]),
+            content=str(row["content"]),
+            sequence_no=int(row["sequence_no"]),
+            created_at=str(row["created_at"]),
+        )
 

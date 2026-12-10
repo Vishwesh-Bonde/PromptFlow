@@ -2,9 +2,14 @@
 
 ### Think while AI thinks.
 
-**PromptFlow** is an educational project that explores live instruction injection during AI response generation.
+**PromptFlow** is an educational project that explores live instruction injection
+during AI response generation, now with ChatGPT-style multi-turn conversations
+and an optional real OpenAI provider.
 
-It allows users to submit new instructions while an AI response is streaming. Instead of modifying an in-flight model request, PromptFlow safely cancels the existing generation, preserves its partial draft, reconstructs the context, and starts a replacement generation.
+It allows users to submit new instructions while an AI response is streaming.
+Instead of modifying an in-flight model request, PromptFlow safely cancels the
+existing generation, preserves its partial draft, reconstructs the context, and
+starts a replacement generation.
 
 ## Current Status
 
@@ -15,26 +20,49 @@ It allows users to submit new instructions while an AI response is streaming. In
 | 1 | Database, persistence, state management, recovery | Complete |
 | 2 | AI generation pipeline, mock provider, SSE streaming | Complete |
 | 3 | Live instructions, cancellation, replacement, manual stop | Complete |
-| 4 | Browser interface | Planned |
-| 5 | Real AI provider integration | Planned |
+| 4 | Browser interface | Complete |
+| 5 | OpenAI Responses provider and multi-turn conversations | Complete |
 | 6 | Hardening and extended testing | Planned |
 
-**130 automated offline tests passing.**
+**159 automated offline tests passing**, plus **22/22 browser checks** in
+headless Edge against the mock provider.
+
+The deterministic mock provider remains the default. No test needs an API key,
+and the normal suite never contacts OpenAI. A live OpenAI request was **not**
+executed in this environment because no key was configured, so live-provider
+verification is pending and must be done separately with a valid
+`OPENAI_API_KEY` and `OPENAI_MODEL`.
 
 ## Key Features
 
 - **Live Instructions:** Submit instructions while generation is running.
-- **Instruction Classification:** Classifies instructions as `ADDITION`, `MODIFY`, `CORRECTION`, `RESTRICTION`, `REFOCUS`, or `NEW_TASK`.
-- **Debounced Regeneration:** Groups rapid instructions into one replacement generation.
-- **Safe Cancellation:** Waits for the previous worker and provider cleanup before restarting.
-- **Context Reconstruction:** Uses the original prompt, ordered instructions, classifications, and previous partial draft.
-- **Draft Preservation:** Maintains the last successful answer separately from the current working draft.
-- **Generation Fencing:** Prevents outdated workers from modifying newer task state.
+- **Instruction Classification:** Classifies instructions as `ADDITION`,
+  `MODIFY`, `CORRECTION`, `RESTRICTION`, `REFOCUS`, or `NEW_TASK`.
+- **Debounced Regeneration:** Groups rapid instructions into one replacement
+  generation.
+- **Safe Cancellation:** Waits for the previous worker and provider cleanup
+  before restarting.
+- **Context Reconstruction:** Uses the original prompt, ordered instructions,
+  classifications, and the previous partial draft.
+- **Draft Preservation:** Maintains the last successful answer separately from
+  the current working draft.
+- **Generation Fencing:** Prevents outdated workers from modifying newer task
+  state.
 - **Manual Stop:** Stops generation safely while preserving partial output.
+- **Multi-Turn Conversations:** Persists conversations and committed turns in
+  SQLite and rebuilds provider context from local history.
+- **OpenAI Responses API:** Optional real provider using the official SDK and
+  `client.responses.create(..., stream=True)`.
+- **ChatGPT-Style UI:** Conversation sidebar, streaming Markdown, live update
+  controls, stop control, refresh recovery, and a mobile drawer.
+- **Safe Markdown:** Rendered by building DOM nodes with `textContent`; no
+  untrusted HTML is assigned to `innerHTML`.
 - **Real-Time Streaming:** Uses Server-Sent Events (SSE).
-- **Persistent Storage:** Stores tasks, instructions, generations, and durable events in SQLite.
+- **Persistent Storage:** Stores tasks, instructions, generations, conversations,
+  and durable events in SQLite.
 - **Startup Recovery:** Reconciles interrupted tasks after application restart.
-- **Deterministic Testing:** Uses asynchronous event barriers to test concurrency and cancellation.
+- **Deterministic Testing:** Uses asynchronous event barriers to test concurrency
+  and cancellation.
 
 ## How It Works
 
@@ -56,6 +84,12 @@ flowchart TD
     D --> M[Commit final answer]
 ```
 
+A conversation is an additive layer over the same engine. Each user turn creates
+a normal task. The user message is inserted in the same transaction as task
+creation, and the assistant message is inserted only when a generation commits.
+The next turn is reconstructed from local SQLite history; there is no remote
+`previous_response_id` dependency.
+
 ## Architecture
 
 ```mermaid
@@ -74,14 +108,17 @@ flowchart TD
 
 | Component | Responsibility |
 |---|---|
-| FastAPI | HTTP API and application lifecycle |
-| Task Manager | Task operations and snapshots |
-| Generation Coordinator | Workers, cancellation, debounce, replacement, stop |
-| Context Builder | Reconstructs generation context |
+| FastAPI | HTTP API, static frontend, and application lifecycle |
+| Conversation API | Create/list/load conversations and start one task per user turn |
+| Task Manager | Task operations, snapshots, conversation-linked creation |
+| Generation Coordinator | Workers, cancellation, debounce, replacement, stop, history loading |
+| Context Builder | Reconstructs replacement context and conversation history |
 | Instruction Classifier | Deterministic instruction classification |
-| Repository | Database operations and generation fencing |
+| Repository | Database operations, conversation persistence, generation fencing |
 | Event Bus | SSE subscribers and overflow recovery |
 | Mock Provider | Deterministic asynchronous streaming |
+| OpenAI Provider | Optional Responses-API streaming adapter |
+| Frontend | Vanilla ES-module chat interface served by FastAPI |
 
 ## Technology Stack
 
@@ -92,7 +129,9 @@ flowchart TD
 | Concurrency | asyncio |
 | Database | SQLite, aiosqlite |
 | Streaming | Server-Sent Events |
+| Frontend | Vanilla HTML/CSS/JavaScript ES modules (no build step) |
 | Configuration | pydantic-settings, `.env` |
+| AI SDK | Official OpenAI Python SDK (optional, lazy import) |
 | Testing | pytest, AnyIO, HTTPX |
 | Server | Uvicorn |
 
@@ -118,6 +157,9 @@ Copy-Item .env.example .env
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
+> Use `python -m pip` rather than a bare `pip` command. This also works on
+> machines where the `pip.exe` launcher is restricted by policy.
+
 ### macOS / Linux
 
 ```bash
@@ -134,6 +176,7 @@ cp .env.example .env
 
 | Endpoint | URL |
 |---|---|
+| Browser UI | http://127.0.0.1:8000/ |
 | Health Check | http://127.0.0.1:8000/api/health |
 | API Documentation | http://127.0.0.1:8000/docs |
 
@@ -144,25 +187,93 @@ Expected health response:
   "status": "ok",
   "database": "ok",
   "provider": "mock",
-  "version": "0.3.0"
+  "version": "0.3.0",
+  "model": "Mock provider"
 }
 ```
 
-SQLite database files are created automatically under `data/`.
+When `AI_PROVIDER=openai`, the same response reports the configured model name.
+The API key is never returned. SQLite database files are created automatically
+under `data/`; WAL mode is enabled, so expect `promptflow.db`,
+`promptflow.db-wal`, and `promptflow.db-shm`.
+
+## Browser Interface
+
+Open <http://127.0.0.1:8000/> after starting the server.
+
+The frontend is served by the same FastAPI process:
+
+- `GET /` serves `app/static/index.html`
+- `/static/*` serves the vanilla CSS/JS assets (ES modules, no build step)
+
+The interface is deliberately ChatGPT-like:
+
+- a conversation sidebar with **New chat** and recent conversations;
+- a centered message column with safe Markdown rendering and copy buttons;
+- a composer that switches from **Send** to **Update response** while an answer
+  is streaming;
+- live instruction updates shown inside the active turn;
+- a **Stop generating** control that reports `CANCELLING` until cleanup finishes;
+- refresh recovery through the stored conversation ID and backend history;
+- a mobile drawer, keyboard-accessible controls, and reduced-motion support.
+
+Typical flow:
+
+1. Type a message and press Enter (or click **Send**). If no conversation is
+   open, the UI creates one with `POST /api/conversations`, then calls
+   `POST /api/conversations/{id}/messages`; the backend returns HTTP 202.
+2. The UI loads the authoritative task snapshot (`GET /api/tasks/{task_id}`) and
+   opens the existing `EventSource` stream
+   (`GET /api/tasks/{task_id}/events`).
+3. While generation is active, type another instruction and submit. The UI sends
+   a unique `client_instruction_id` with
+   `POST /api/tasks/{task_id}/instructions` and switches to instruction mode.
+4. If the backend classifies the instruction as `NEW_TASK`, the UI shows an
+   explicit advisory and a **Start a new chat** action; it does not silently
+   create a new task in the current conversation.
+5. Click **Stop generating** to request a manual stop
+   (`POST /api/tasks/{task_id}/stop`). The UI shows `CANCELLING` until the
+   authoritative snapshot/SSE state becomes `STOPPED`.
+6. After a turn is terminal, the next composer submission starts a new task in
+   the same conversation with prior committed turns as context.
+
+Snapshot/SSE handling rules used by the UI:
+
+- The task snapshot is authoritative. The UI replaces local task state from
+  snapshots.
+- The SSE endpoint sends a `snapshot` event first, then live events. Heartbeat
+  comments are ignored.
+- `token_delta` events are applied only when the event's generation version
+  matches the currently displayed draft generation and
+  `offset == current draft length`; otherwise the UI refetches the snapshot.
+- Token deltas are appended to the working draft only (never the committed
+  answer) and are not treated as durable history.
+- On `resync_required`, EventSource reconnect/error recovery, or version/offset
+  mismatch, the UI reconciles by fetching a fresh snapshot.
+- EventSource disconnect does not cancel generation. Refresh restores the last
+  selected conversation ID from `sessionStorage`, then reloads its backend
+  history and active task snapshot; it does not replay missed live token history
+  (no Last-Event-ID replay).
+- Markdown is rendered by building DOM nodes with `textContent`. The frontend
+  never assigns untrusted model or user text to `innerHTML`.
 
 ## Configuration
 
-Configure the application through environment variables or `.env`.
+Configure the application through environment variables or `.env`. See
+`.env.example`.
 
 | Variable | Default | Description |
 |---|---|---|
-| `AI_PROVIDER` | `mock` | Provider selection |
-| `OPENAI_API_KEY` | Empty | Reserved for future provider integration |
-| `OPENAI_MODEL` | Empty | Reserved model configuration |
+| `AI_PROVIDER` | `mock` | `mock` or `openai` |
+| `OPENAI_API_KEY` | Empty | Backend-only secret; required only for `openai` |
+| `OPENAI_MODEL` | Empty | Configurable model name; required only for `openai` |
+| `OPENAI_TIMEOUT_SECONDS` | `120` | OpenAI request/stream timeout |
+| `OPENAI_MAX_OUTPUT_TOKENS` | Empty | Optional OpenAI output-token cap |
+| `CONVERSATION_HISTORY_LIMIT` | `20` | Max prior committed messages included as context |
 | `MOCK_STREAM_DELAY_MS` | `40` | Delay between mock chunks |
 | `MOCK_STREAM_CHUNK_CHARS` | `24` | Characters per mock chunk |
 | `MOCK_INITIAL_DELAY_MS` | `0` | Initial streaming delay |
-| `MOCK_FAILURE_AFTER_CHUNKS` | Empty | Optional mock failure point |
+| `MOCK_FAILURE_AFTER_CHUNKS` | Empty | Optional mock failure point (`0` = before first chunk) |
 | `DATABASE_PATH` | `./data/promptflow.db` | SQLite database location |
 | `INSTRUCTION_DEBOUNCE_MS` | `250` | Instruction debounce window |
 | `CHECKPOINT_INTERVAL_MS` | `500` | Draft checkpoint interval |
@@ -174,20 +285,52 @@ Configure the application through environment variables or `.env`.
 | `SSE_QUEUE_SIZE` | `256` | Per-subscriber event queue size |
 | `SSE_HEARTBEAT_SECONDS` | `15` | SSE heartbeat interval |
 
-**Note:** The real OpenAI provider is not implemented yet. Keep `AI_PROVIDER=mock`.
+Starting with `AI_PROVIDER=openai` without a key or model fails at startup with a
+clear configuration error. Keys are never sent to the frontend, logged, or stored
+in SQLite. `.env` is git-ignored; only placeholder values appear in
+`.env.example`.
 
 ## API Reference
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/health` | Application and database health |
-| `POST` | `/api/tasks` | Create a task and start generation |
-| `GET` | `/api/tasks/{task_id}` | Retrieve task snapshot |
-| `POST` | `/api/tasks/{task_id}/instructions` | Submit a live instruction |
-| `POST` | `/api/tasks/{task_id}/stop` | Stop an active generation |
+| `GET` | `/api/health` | Process and database health; provider and model label, never secrets |
+| `POST` | `/api/conversations` | Create an empty conversation; returns **201** |
+| `GET` | `/api/conversations` | List conversations, most recently updated first |
+| `GET` | `/api/conversations/{conversation_id}` | Conversation summary, stored messages, active task ID and snapshot |
+| `POST` | `/api/conversations/{conversation_id}/messages` | Persist a user message and create a task; **409** if a generation is active |
+| `POST` | `/api/tasks` | Create a standalone task and start generation (legacy path); returns **202** |
+| `GET` | `/api/tasks/{task_id}` | Retrieve the authoritative task snapshot |
+| `POST` | `/api/tasks/{task_id}/instructions` | Submit a live instruction; returns **202** without waiting for replacement |
+| `POST` | `/api/tasks/{task_id}/stop` | Stop an active generation; `CANCELLING` until cleanup finishes |
 | `GET` | `/api/tasks/{task_id}/events` | Subscribe to SSE events |
 
-### Create a Task
+### Create a Conversation and Send a Message
+
+```powershell
+$conversation = Invoke-RestMethod -Method Post `
+  -Uri http://127.0.0.1:8000/api/conversations `
+  -ContentType 'application/json' `
+  -Body '{}'
+
+$turn = Invoke-RestMethod -Method Post `
+  -Uri "http://127.0.0.1:8000/api/conversations/$($conversation.id)/messages" `
+  -ContentType 'application/json' `
+  -Body '{"prompt":"Explain event loops in one paragraph."}'
+$turn
+```
+
+```json
+{"conversation_id":"...","task_id":"...","status":"GENERATING","generation_version":1}
+```
+
+`GET /api/conversations/{id}` returns committed history plus the active task
+snapshot. Sending another message while that task is active returns **409**;
+send a live instruction to the task instead. Sending the next message after the
+task is terminal starts a new task in the same conversation, with prior
+committed turns supplied as provider context.
+
+### Create a Standalone Task
 
 ```http
 POST /api/tasks
@@ -199,6 +342,8 @@ Content-Type: application/json
   "prompt": "Explain event loops in one paragraph."
 }
 ```
+
+This path is still supported for callers that do not use conversations.
 
 ### Submit a Live Instruction
 
@@ -214,7 +359,11 @@ Content-Type: application/json
 }
 ```
 
-Use `client_instruction_id` to make retries idempotent.
+Use `client_instruction_id` to make retries idempotent. The response includes the
+persisted kind, sequence number, and next generation version. `NEW_TASK` does not
+silently rewrite the current task. It is persisted and reported with
+`requires_new_task: true`; the API message tells the client to create a separate
+task, and the original prompt remains immutable.
 
 ### Stop Generation
 
@@ -222,7 +371,10 @@ Use `client_instruction_id` to make retries idempotent.
 POST /api/tasks/{task_id}/stop
 ```
 
-A stop request returns `CANCELLING`. The task becomes `STOPPED` only after cleanup finishes.
+A stop request returns `CANCELLING`. The task becomes `STOPPED` only after
+provider cleanup and the worker have terminated. A repeated stop is idempotent
+and returns `changed: false`. The latest partial draft remains visible through
+`working_draft` and `working_draft_generation_version`.
 
 ### Instruction Classification
 
@@ -235,9 +387,8 @@ A stop request returns `CANCELLING`. The task becomes `STOPPED` only after clean
 | `REFOCUS` | Changes the main focus |
 | `NEW_TASK` | Requests an unrelated task |
 
-Classification is deterministic metadata. It does not rewrite or discard the user's instruction.
-
-`NEW_TASK` is persisted and returned with `requires_new_task: true`. It does not silently replace the existing task.
+Classification is deterministic metadata. It does not rewrite or discard the
+user's instruction.
 
 ## SSE Events
 
@@ -279,64 +430,101 @@ token_delta / checkpoint
 generation_completed
 ```
 
-SSE uses snapshot-based recovery. Token deltas and checkpoints are not persisted for replay.
+A manual stop publishes `generation_invalidated`, then after cleanup
+`generation_cancelled`, `draft_preserved`, `task_stopped`, and `status: STOPPED`.
+If cleanup exceeds `CANCELLATION_TIMEOUT_SECONDS`, an `error` event with
+`code: cancellation_timeout` is sent and the task remains truthfully
+`CANCELLING` until cleanup resolves.
+
+SSE uses snapshot-based recovery. Token deltas and checkpoints are not persisted
+for replay. The frontend applies a `token_delta` only when its generation version
+matches the displayed draft and its offset equals the current buffered length;
+otherwise it fetches a fresh snapshot.
 
 ## Engineering Guarantees
 
-- **Version Fencing:** Every generation has a version. Stale generations cannot overwrite newer state.
+- **Version Fencing:** Every generation has a version. Stale generations cannot
+  overwrite newer state.
 - **Single Worker:** Only one active generation worker per task.
 - **Safe Replacement:** A replacement waits for previous worker cleanup.
-- **Atomic Persistence:** Database transactions protect instruction acceptance, checkpoints, and terminal state changes.
-- **Draft Integrity:** Cancelled or failed generations do not destroy the last committed answer.
+- **Atomic Persistence:** Database transactions protect instruction acceptance,
+  checkpoints, and terminal state changes.
+- **Draft Integrity:** Cancelled or failed generations do not destroy the last
+  committed answer.
 - **Idempotency:** Duplicate instructions and stop requests are handled safely.
-- **Bounded SSE Queues:** Slow subscribers trigger resynchronization instead of unbounded memory growth.
+- **Instructions Are Data:** Exact instruction text and deterministic
+  classification are committed before HTTP 202. In-flight requests are never
+  mutated.
+- **Truthful Manual Stop:** Stop intent commits before the response; `STOPPED` is
+  claimed only after cleanup.
+- **Bounded SSE Queues:** Slow subscribers trigger resynchronization instead of
+  unbounded memory growth.
+- **Snapshot-First Streaming:** Token deltas are live-only; overflow and
+  reconnects recover from the authoritative snapshot.
 - **Disconnect Safety:** Disconnecting an SSE client does not cancel generation.
-- **Startup Recovery:** Active tasks are reconciled from SQLite before serving traffic.
-- **Deterministic Tests:** Concurrency tests use `asyncio.Event` barriers rather than arbitrary sleeps.
+- **Transactional Migrations:** Schema changes and `user_version` commit
+  together; migration 2 is additive and tolerant of pre-existing tasks.
+- **Startup Recovery:** Active tasks are reconciled from SQLite before serving
+  traffic.
+- **Deterministic Tests:** Concurrency tests use `asyncio.Event` barriers rather
+  than arbitrary sleeps.
+- **Conversations Are a Durable Layer:** Each user turn creates a normal task.
+  The assistant row is inserted inside the same fenced commit transaction, so
+  history cannot claim an answer that failed to commit.
+- **Local Context Reconstruction:** The last configured committed messages
+  (excluding the active task) are supplied to the provider. No remote
+  `previous_response_id` is used.
+- **One Active Generation per Conversation:** A second message while a task is
+  active returns **409**; live changes go through the instruction endpoint.
+- **OpenAI Is an Adapter:** `OpenAIProvider` uses `AsyncOpenAI` and
+  `responses.create(..., stream=True)`, maps SDK failures to safe
+  `ProviderError` codes, propagates cancellation, and closes the stream in
+  `finally`. The SDK is imported only when selected.
+- **API Key Stays Backend-Only:** No key field, no key in HTML/JS, and no key in
+  responses or logs.
+- **Build-Free Frontend:** Vanilla ES modules are served by FastAPI. Safe
+  Markdown is rendered with DOM nodes and `textContent`.
 
 ## Project Structure
 
 ```text
 app/
-├── main.py
-├── config.py
-├── api/
-│   ├── health.py
-│   ├── tasks.py
-│   └── events.py
-├── core/
-│   ├── state.py
-│   ├── errors.py
-│   ├── clock.py
-│   ├── event_types.py
-│   ├── event_bus.py
-│   ├── task_manager.py
-│   ├── generation_coordinator.py
-│   ├── context_builder.py
-│   └── instruction_classifier.py
-├── services/
-│   ├── ai_provider.py
-│   ├── mock_provider.py
-│   └── factory.py
-├── database/
-│   ├── connection.py
-│   ├── migrations.py
-│   ├── schema.sql
-│   ├── records.py
-│   └── repository.py
-└── schemas/
-    └── task.py
-
+  main.py                  app factory, lifespan, provider/coordinator wiring
+  config.py                validated settings
+  api/health.py            health endpoint (provider + model label)
+  api/tasks.py             create/snapshot/instruction/stop endpoints
+  api/conversations.py     create/list/load conversations, send a message
+  api/events.py            SSE endpoint and frame generator
+  core/state.py            lifecycle enums and transition tables
+  core/errors.py           domain exceptions
+  core/clock.py            UTC timestamps
+  core/event_types.py      durable and live event names
+  core/event_bus.py        bounded SSE fan-out and overflow resync
+  core/task_manager.py     task use cases and snapshot assembly
+  core/generation_coordinator.py  workers, debounce, replacement, stop, fencing
+  core/context_builder.py  provider request from persisted state and history
+  core/instruction_classifier.py deterministic instruction metadata
+  services/ai_provider.py  provider protocol and request/error types
+  services/mock_provider.py deterministic test provider
+  services/openai_provider.py OpenAI Responses API adapter (lazy import)
+  services/factory.py      provider selection and key/model validation
+  database/connection.py   aiosqlite lifecycle and cancellation-safe transactions
+  database/migrations.py   transactional migrations (v1 tasks, v2 conversations)
+  database/schema.sql      schema (migration 1)
+  database/schema_v2.sql   conversations/messages + tasks.conversation_id (v2)
+  database/records.py      typed row records
+  database/repository.py   all SQL and conversation/message persistence
+  schemas/task.py          request/response models and size checks
+  static/                  vanilla HTML/CSS/ES-module chat UI
 tests/
-├── unit/
-├── api/
-└── integration/
-
-docs/
-├── architecture.md
-├── live-instruction-flow.md
-└── testing.md
-
+  unit/                    state, config, validation, events, providers, classifier
+  api/                     health, tasks, conversations, static UI contracts
+  integration/             repository, migrations, recovery, generation/SSE,
+                           live instruction replacement and stop races
+docs/architecture.md       component design, state table, fencing/recovery, SSE,
+                           conversations, OpenAI provider, frontend
+docs/live-instruction-flow.md  replacement/stop sequence, context, conversations
+docs/testing.md            coverage and traceability
 .env.example
 .gitignore
 requirements.txt
@@ -346,16 +534,16 @@ README.md
 ## Running Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest
-```
-
-Additional verification:
-
-```powershell
+.\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m compileall -q app tests
 ```
 
-**Test coverage includes:**
+The suite uses temporary SQLite files and anyio's asyncio backend. It never
+contacts a real AI provider and needs no credentials. The OpenAI provider is
+tested with a fake SDK client, so request handling, error mapping, cancellation,
+and cleanup are covered without network access.
+
+Test coverage includes:
 
 - State transitions and validation
 - Database migrations and recovery
@@ -365,8 +553,14 @@ Additional verification:
 - Debouncing and idempotency
 - Manual stop and race conditions
 - SSE ordering and queue overflow
+- Conversation persistence, history context, and active-turn rules
+- OpenAI provider request shape, streaming, and safe errors
+- Static UI contracts and safe rendering
 
-All tests run offline using the deterministic mock provider.
+The browser flow was verified in headless Edge against the mock provider
+(22/22 checks), including streaming, live instructions, stop, multi-turn
+history, refresh recovery, sidebar ordering, and the 390px mobile drawer. A live
+OpenAI response remains pending because no key was configured.
 
 See:
 - `docs/testing.md`
@@ -377,20 +571,36 @@ See:
 
 - Single-process architecture; do not run multiple Uvicorn workers.
 - SQLite is intended for this local project, not horizontal scaling.
-- No authentication or multi-tenancy.
-- No browser interface yet.
-- No real AI provider integration yet.
+- No authentication or multi-tenancy. Conversations are local to the SQLite
+  file.
+- No vector search, embeddings, RAG, or multi-agent workflows.
 - No `Last-Event-ID` replay; reconnect using the task snapshot.
+- Token deltas can be missing after reconnect until the next checkpoint or the
+  final completion; the committed answer remains authoritative.
 - Instruction classification uses deterministic heuristics, not an LLM.
-- Provider cancellation is cooperative. A cleanup timeout leaves the task in `CANCELLING` and prevents replacement until cleanup finishes.
-- Failed replacements are not restarted automatically.
-- SQLite files stored in OneDrive may experience synchronization-related locking issues. Use a local, non-synced `DATABASE_PATH` if needed.
+  `NEW_TASK` only adds an explicit advisory response rather than creating a task.
+- Provider cancellation is cooperative. A cleanup timeout leaves the task in
+  `CANCELLING` and prevents replacement until cleanup finishes.
+- Failed replacements are not restarted automatically; submit another
+  instruction to resume from the retained draft/committed answer.
+- The OpenAI adapter is implemented and covered with a fake SDK client, but a
+  live request was not run here because no API key was available. Verify it with
+  a valid `OPENAI_API_KEY` and `OPENAI_MODEL`; use a small
+  `OPENAI_MAX_OUTPUT_TOKENS` first.
+- Conversation context is limited to the most recent
+  `CONVERSATION_HISTORY_LIMIT` committed messages. Older turns remain stored and
+  visible but are not sent to the provider.
+- Assistant history is added only when a generation commits. A failed, cancelled,
+  or stopped turn leaves its user message in history but no assistant message;
+  the preserved partial draft remains available through the task snapshot.
+- SQLite files stored in OneDrive may experience synchronization-related locking
+  issues. Use a local, non-synced `DATABASE_PATH` if needed.
 
 ## Roadmap
 
 - [x] Phase 1 — Persistence and state management
 - [x] Phase 2 — Generation pipeline and SSE streaming
 - [x] Phase 3 — Live instruction replacement and safe cancellation
-- [ ] Phase 4 — Browser-based interface
-- [ ] Phase 5 — Optional OpenAI Responses API integration
-- [ ] Phase 6 — Hardening and extended testing
+- [x] Phase 4 — Browser-based interface
+- [x] Phase 5 — OpenAI Responses provider and multi-turn conversations
+- [ ] Phase 6 — Hardening, full documentation, and interview preparation

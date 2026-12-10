@@ -59,6 +59,7 @@ class HealthResponse(BaseModel):
     database: Literal["ok"]
     provider: Literal["mock", "openai"]
     version: str
+    model: str | None = None
 
 
 class TaskResponse(BaseModel):
@@ -150,6 +151,43 @@ class TaskStopResponse(BaseModel):
     generation_version: int
     stop_requested: bool
     changed: bool
+
+
+class ConversationCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, max_length=200)
+
+
+class ConversationSummaryResponse(BaseModel):
+    id: str
+    title: str
+    created_at: str
+    updated_at: str
+
+
+class ConversationMessageResponse(BaseModel):
+    id: str
+    conversation_id: str
+    task_id: str | None
+    role: str
+    content: str
+    sequence_no: int
+    created_at: str
+
+
+class ConversationDetailResponse(BaseModel):
+    conversation: ConversationSummaryResponse
+    messages: list[ConversationMessageResponse]
+    active_task_id: str | None = None
+    active_task: TaskStateResponse | None = None
+
+
+class ConversationMessageCreateResponse(BaseModel):
+    conversation_id: str
+    task_id: str
+    status: TaskStatus
+    generation_version: int
 
 
 def enforce_max_chars(value: str, limit: int, field_name: str) -> str:

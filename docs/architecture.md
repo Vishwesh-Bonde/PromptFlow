@@ -1,9 +1,11 @@
 # PromptFlow Architecture
 
-> Status: **Phase 3 complete** — live instruction classification and acceptance,
-> debounce, safe replacement, manual stop, generation/instruction-sequence
-> fencing, and the bounded SSE event system. The browser UI and the optional
-> OpenAI adapter belong to later phases.
+> Status: **Phase 5 complete** — multi-turn SQLite-backed conversations, the
+> ChatGPT-style browser UI, and the optional OpenAI Responses-API provider.
+> Phases 2–3 remain unchanged: version-fenced generation, live instructions,
+> debounce, safe replacement, manual stop, and the bounded SSE event system. The
+> deterministic mock provider is still the default and the only provider used by
+> the automated suite.
 
 ## 1. Process model
 
@@ -24,24 +26,27 @@ operational state for the current process.
 
 | Component | Responsibility | Phase |
 |---|---|---|
-| `app/main.py` | app factory, lifespan, startup migration/recovery, provider wiring, shutdown cleanup | 1–3 |
-| `app/config.py` | environment validation, provider selection, limits, debounce/checkpoint/cancellation/SSE settings | 1–3 |
-| `app/api/health.py` | dependency health check | 1 |
+| `app/main.py` | app factory, lifespan, startup migration/recovery, provider wiring, shutdown cleanup | 1–5 |
+| `app/config.py` | environment validation, provider selection, limits, OpenAI/conversation/history settings | 1–5 |
+| `app/api/health.py` | dependency health check plus non-secret provider/model label | 1, 5 |
 | `app/api/tasks.py` | create task, instruction, stop, and snapshot endpoints | 2–3 |
+| `app/api/conversations.py` | create/list/load conversations, persist a user turn as a normal task, enforce one active generation | 5 |
 | `app/api/events.py` | SSE endpoint, snapshot ordering, draft dedup, heartbeat, subscriber cleanup | 2–3 |
-| `app/core/task_manager.py` | task-level use cases, classification, snapshot/draft provenance | 2–3 |
-| `app/core/generation_coordinator.py` | worker lifecycle, streaming, debounce, replacement, stop cleanup, fencing, shutdown | 2–3 |
+| `app/core/task_manager.py` | task-level use cases, classification, snapshot/draft provenance, conversation-linked creation | 2–5 |
+| `app/core/generation_coordinator.py` | worker lifecycle, streaming, debounce, replacement, stop cleanup, fencing, history loading, shutdown | 2–5 |
 | `app/core/instruction_classifier.py` | deterministic metadata classification without an LLM | 3 |
 | `app/core/event_bus.py` | bounded per-subscriber queues, fan-out, overflow resync | 2 |
-| `app/core/context_builder.py` | provider request from immutable prompt, ordered instructions, classifications, previous draft | 2–3 |
+| `app/core/context_builder.py` | provider request from immutable prompt, ordered instructions, classifications, previous draft, conversation history | 2–5 |
 | `app/core/state.py` | lifecycle enums and transition tables | 1–3 |
 | `app/core/event_types.py` | durable and live event names | 1–3 |
-| `app/database/repository.py` | all SQL, instruction/stop/replacement transactions, fences | 1–3 |
-| `app/database/connection.py` | single connection, cancellation-safe begin/rollback/commit | 1–3 |
-| `app/services/ai_provider.py` | provider protocol, request/error types | 2–3 |
+| `app/database/repository.py` | all SQL: task/instruction/stop/replacement fences plus conversation and message transactions | 1–5 |
+| `app/database/connection.py` | single connection, cancellation-safe begin/rollback/commit | 1–5 |
+| `app/database/migrations.py` | transactional migration registry (task schema v1, conversation schema v2) | 1–5 |
+| `app/services/ai_provider.py` | provider protocol, history/request/error types | 2–5 |
 | `app/services/mock_provider.py` | deterministic, barrier-controllable mock stream | 2 |
-| `app/services/factory.py` | provider construction; OpenAI remains unavailable until Phase 5 | 2 |
-| `app/static/*` | vanilla JS UI | 4 |
+| `app/services/openai_provider.py` | official SDK Responses-API streaming adapter, safe error mapping, cleanup | 5 |
+| `app/services/factory.py` | provider construction; validates OpenAI key/model and lazily imports the SDK | 2–5 |
+| `app/static/*` | vanilla ES-module chat UI: conversations, snapshot-first SSE, live instructions, safe Markdown | 4–5 |
 
 The API layer validates transport concerns and calls the task manager. It does
 not contain generation orchestration logic, and route handlers never execute SQL.
@@ -49,6 +54,12 @@ not contain generation orchestration logic, and route handlers never execute SQL
 ## 3. Database model
 
 ```text
+conversations (1) ───< conversation_messages   ordered by sequence_no
+        │
+        └──< tasks (nullable conversation_id) ───< instructions
+                                              ├──< generations
+                                              └──< task_events
+
 tasks (1) ───< instructions        ordered by sequence_no, unique per task
   │
   ├──────────< generations         keyed by (task_id, version)
@@ -57,6 +68,15 @@ tasks (1) ───< instructions        ordered by sequence_no, unique per task
 ```
 
 - `tasks.original_prompt` is immutable, enforced by a database trigger.
+- `tasks.conversation_id` is nullable. Legacy tasks created through
+  `POST /api/tasks` remain fully valid and participate in no conversation.
+- `conversations` stores a title and timestamps. `conversation_messages` stores
+  ordered `user`/`assistant` turns, an optional `task_id`, and exact content.
+  The assistant turn is written only inside a successful generation commit.
+- Conversation message sequence numbers are allocated in the same write
+  transaction as the turn they belong to. The user turn is inserted with task
+  creation, before any provider stream can commit, so ordering is stable even
+  with an instant provider.
 - `tasks.instruction_seq` is the highest accepted instruction sequence.
 - `tasks.generation_version` is the **desired generation version** (fence). Both
   instruction acceptance and manual stop advance it.
@@ -203,7 +223,97 @@ order. The durable rules are:
    and coordinator handoff together, and the coordinator ignores any late handoff
    that would roll the local target back or revive a stop.
 
-## 7. What is authoritative?
+## 7. Phase 5 conversations, provider, and frontend
+
+### Conversation data flow
+
+A conversation is an **additive layer** over the existing task engine. It does
+not introduce a second generation mechanism:
+
+1. `POST /api/conversations` inserts a conversation row (default title
+   `New chat`) and returns **201**.
+2. `POST /api/conversations/{id}/messages` validates the prompt with the same
+   limit as `POST /api/tasks`, rejects an active generation with **409**, then
+   calls the normal `TaskManager.create_task(..., conversation_id=...)`.
+3. Task creation and the **user message** are inserted in one transaction. The
+   task and generation v1 are the same durable rows used by the standalone API.
+4. When the worker starts, it reads the conversation's messages from SQLite,
+   takes the most recent `CONVERSATION_HISTORY_LIMIT` rows, and passes them to
+   `build_generation_request`. The current task's own user message is filtered
+   out because the current prompt is supplied separately.
+5. On a successful fenced commit, `commit_generation` writes the committed
+   answer to `tasks.committed_answer` **and** idempotently inserts the
+   assistant `conversation_messages` row in the same database transaction. A
+   failed, cancelled, or stopped turn never creates an assistant history row.
+6. `GET /api/conversations/{id}` returns the conversation summary, all stored
+   messages, and — if the latest task is in an active status — its authoritative
+   task snapshot. This lets the UI restore both committed history and an
+   in-flight response after refresh.
+
+There is **one active generation per conversation**. The active check covers
+`GENERATING`, `UPDATE_PENDING`, `REVISING`, and `CANCELLING`. While active, the
+UI does not send a new message; it sends a live instruction to the existing
+task. Once the task is terminal (including `FAILED`, `STOPPED`, or
+`INTERRUPTED`), the next message creates a new task in the same conversation.
+
+History is always local. The OpenAI adapter is **not** given a remote
+`previous_response_id`; it receives the reconstructed message list. This keeps
+the same context rules for the mock and real providers and makes the context
+inspectable in SQLite.
+
+### OpenAI Responses provider
+
+`app/services/openai_provider.py` is selected only when
+`AI_PROVIDER=openai`. The factory imports the SDK lazily, so mock-mode startup
+and tests do not import or require it.
+
+- The client is the official `openai.AsyncOpenAI`.
+- Generation uses `client.responses.create(..., stream=True)` and consumes
+  `response.output_text.delta` events. It does not use Chat Completions or the
+  Assistants API.
+- `store=False` is set; the application retains its own history.
+- The request contains a system instruction, prior committed user/assistant
+  messages, the current user prompt, any ordered live instructions with their
+  deterministic kinds, and the previous partial draft as reference material.
+- The SDK failure surface is mapped to safe `ProviderError` codes such as
+  `openai_auth_error`, `openai_rate_limit`, `openai_quota_error`,
+  `openai_context_length`, `openai_timeout`, and `openai_connection_error`. Raw
+  provider messages are not copied into API responses or logs.
+- The stream is closed in `finally`; cancellation is re-raised so the existing
+  coordinator cleanup and version fencing continue to work.
+- The API key is read from `Settings` (`SecretStr`) and passed only to the SDK.
+  It is never returned by any endpoint, written to SQLite, or included in the
+  frontend bundle.
+
+`GET /api/health` exposes the provider name and a non-secret model label so the
+UI can show the configured model without ever seeing credentials.
+
+### Frontend
+
+The frontend is served directly by FastAPI and uses native ES modules; there is
+no bundler, framework, or build step.
+
+- `state.js` holds the selected conversation, backend messages, active task ID,
+  snapshot, connection state, and the live draft buffer.
+- `api.js` wraps the existing fetch-based task API plus the conversation API.
+- `events.js` owns the single `EventSource` connection.
+- `ui.js` orchestrates conversation selection/creation, sending messages and
+  live instructions, stop, reconnect, and snapshot reconciliation.
+- `render.js` builds all dynamic nodes with `createElement`/`textContent`.
+  Markdown support (paragraphs, headings, lists, fenced code, inline code,
+  bold/italic) is a small DOM-building renderer. Untrusted strings are never
+  assigned to `innerHTML`.
+- The task snapshot remains authoritative. Token deltas are appended only when
+  the event's generation version matches the displayed draft generation and its
+  offset equals the current buffered length; otherwise the client reconciles by
+  fetching `GET /api/tasks/{task_id}`.
+- Refresh restores the selected conversation ID from `sessionStorage`, then
+  reloads history plus any active snapshot from the backend. It never treats
+  session storage as conversation history.
+- The sidebar becomes an off-canvas drawer on narrow viewports, with a backdrop,
+  keyboard focus handling, `aria-expanded`, and reduced-motion support.
+
+## 8. What is authoritative?
 
 | State | Authority | Notes |
 |---|---|---|
@@ -212,6 +322,7 @@ order. The durable rules are:
 | committed answer | SQLite `tasks.committed_answer` | written only by a fenced commit |
 | working draft / checkpoints | SQLite `generations.draft_text` | updated by fenced checkpoints and final cleanup |
 | generation outcome | SQLite `generations.status` | terminal states are immutable |
+| conversation turns | SQLite `conversation_messages` | ordered by `sequence_no`; assistant rows only from committed generations |
 | timeline | SQLite `task_events` | coarse events only |
 | locks, worker handles, subscriber queues, live token deltas | in-memory runtime | operational only; lost on restart |
 
@@ -239,8 +350,15 @@ order. The durable rules are:
    the committed answer. `working_draft_generation_version` and
    `working_draft_generation_status` identify exactly which attempt produced the
    visible text.
+7. Conversation history is read from `conversation_messages`, not reconstructed
+   from task rows or events. The active task's own message is excluded when the
+   provider request is built, and only the most recent
+   `CONVERSATION_HISTORY_LIMIT` messages are supplied. After a restart, stored
+   turns remain visible even though their tasks may now be `INTERRUPTED` or
+   terminal; a turn whose generation never committed has a user message but no
+   assistant message.
 
-## 8. Concurrency, fencing, and cancellation ordering
+## 9. Concurrency, fencing, and cancellation ordering
 
 The core invariant is: **at most one worker per task may change durable task
 state, and only while its version is current.**
@@ -285,7 +403,7 @@ Its only allowed write is its own cleanup row: final draft plus `CANCELLED`,
 also update the task to `FAILED`/`INTERRUPTED` in the same transaction. No
 cleanup path may change the committed answer or instruction sequence.
 
-## 9. SSE protocol
+## 10. SSE protocol
 
 Endpoint: `GET /api/tasks/{task_id}/events` (`text/event-stream`).
 
@@ -354,36 +472,44 @@ draft than the bytes already streamed. The next checkpoint or the final
 completion event corrects the visible state. This is a deliberate trade-off to
 keep SQLite writes bounded; the committed answer is always authoritative.
 
-## 10. Schema migrations
+## 11. Schema migrations
 
 - `schema.sql` is read at startup and split with `sqlite3.complete_statement`, so
-  trigger bodies are handled correctly.
+  trigger bodies are handled correctly. Migration 2 loads
+  `app/database/schema_v2.sql` the same way.
 - Each migration runs inside one `BEGIN IMMEDIATE` transaction together with its
-  `PRAGMA user_version` bump.
+  `PRAGMA user_version` bump. Migration 2 is additive: it creates
+  `conversations`/`conversation_messages` and adds a nullable
+  `tasks.conversation_id` column. Existing rows are not rewritten.
 - Any failure rolls back both DDL and the version number. A retry starts from the
   same version with no partial schema.
 - `executescript` is not used because it commits the open transaction first.
 - A database newer than the code is refused with a clear `MigrationError`.
 
-## 11. Known Phase 3 limitations
+## 12. Known limitations
 
-- No browser UI (Phase 4).
 - Instruction classification is a deterministic heuristic, not semantic
   understanding. `NEW_TASK` is advisory: the instruction is still persisted in
-  the current task and the response tells the client to create a separate task.
+  the current task and the response tells the client to start a separate chat.
 - Provider cancellation is cooperative. A provider that ignores cancellation
   beyond the timeout leaves the task `CANCELLING` with an explicit error and no
   replacement. If it eventually unwinds, a pending manual stop is finalized; a
   pending replacement still requires a fresh instruction.
 - A failed or cancelled replacement is not retried automatically. Submit another
   instruction to resume from the retained draft/committed answer.
-- `AI_PROVIDER=openai` is validated by configuration but deliberately fails at
-  startup until the adapter is implemented in Phase 5. Tests never contact a real
-  provider.
+- The OpenAI adapter is verified with a fake SDK client but no live request was
+  made in this environment because no API key was configured. Live verification
+  is pending and must be performed separately with a valid key/model.
+- Conversation context is limited to the latest
+  `CONVERSATION_HISTORY_LIMIT` messages; older messages remain stored and visible
+  but are not sent to the provider.
+- History is stored per conversation, not per user. There is no auth,
+  multi-tenancy, or access control.
 - SSE has no `Last-Event-ID` replay. Recovery is snapshot-based by design.
 - Token deltas can be missing after reconnect until the next checkpoint or
   completion.
 - Single process, one connection, SQLite only. This is an educational
-  correctness model, not a scalability claim.
+  correctness model, not a scalability claim. Do not run multiple Uvicorn
+  workers.
 - SQLite over OneDrive can experience file-lock issues; set `DATABASE_PATH` to a
   non-synced directory if WAL files cause problems.

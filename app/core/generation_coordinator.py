@@ -921,10 +921,19 @@ class GenerationCoordinator:
                 for instruction in state.instructions
                 if instruction.sequence_no <= generation.base_instruction_seq
             )
+            conversation_history: tuple = ()
+            if task.conversation_id is not None:
+                all_messages = await self._repository.list_conversation_messages(
+                    task.conversation_id
+                )
+                limit = self._settings.conversation_history_limit
+                conversation_history = tuple(all_messages[-limit:])
+
             request = build_generation_request(
                 task=task,
                 instructions=instructions,
                 previous_generation=state.previous_generation,
+                conversation_history=conversation_history,
             )
 
             async with asyncio.timeout(self._settings.provider_timeout_seconds):

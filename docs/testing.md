@@ -3,16 +3,24 @@
 ## Commands
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m compileall -q app tests
+node --check app/static/js/ui.js
+node --check app/static/js/render.js
+node --check app/static/js/state.js
 ```
 
 The suite runs entirely offline against temporary SQLite databases. Async tests
 use anyio's first-party pytest plugin restricted to asyncio. No browser, network,
-API key, or paid service is involved. The mock provider is the only provider
-constructed by the application in this phase.
+API key, or paid service is involved.
 
-## Current coverage (130 tests)
+The application constructs only `MockAIProvider` during normal tests. The OpenAI
+adapter is covered by unit tests that inject a fake SDK client, so request shape,
+stream handling, error mapping, cancellation, and cleanup are verified without
+importing credentials or touching the network. A live OpenAI request is **not**
+part of the suite and was not run in this environment.
+
+## Current coverage (159 tests)
 
 | Area | File | Tests | What is verified |
 |---|---|---|---|
@@ -21,15 +29,21 @@ constructed by the application in this phase.
 | Request validation | `tests/unit/test_schemas.py` | 8 | blank input, whitespace preservation, extra fields, size-limit errors that do not echo text |
 | Event bus | `tests/unit/test_event_bus.py` | 4 | independent subscriber queues, slow-subscriber overflow/resync, unsubscribe isolation, sequence advancement |
 | Mock provider | `tests/unit/test_mock_provider.py` | 3 | deterministic chunk order/content, failure after N chunks, cancellation at an event barrier |
-| Provider factory | `tests/unit/test_provider_factory.py` | 1 | `openai` is unavailable in this phase and fails without any network call |
+| Provider factory | `tests/unit/test_provider_factory.py` | 4 | mock construction, OpenAI key/model validation, lazy SDK import, clear configuration errors |
+| OpenAI provider | `tests/unit/test_openai_provider.py` | 13 | Responses API request shape, history conversion, delta streaming, completed/empty output, cancellation propagation, stream close, and safe error mapping (auth, rate limit, quota, context length, timeout, connection) |
 | Instruction classifier | `tests/unit/test_instruction_classifier.py` | 8 | all six deterministic kinds, repeated-call stability, safe default for blank input |
-| Health API | `tests/api/test_health.py` | 3 | 200 shape, no path/secret leakage, 503 when the database is unavailable |
+| Health API | `tests/api/test_health.py` | 3 | 200 shape including provider/model label, no path/secret leakage, 503 when the database is unavailable |
 | Task API | `tests/api/test_tasks.py` | 9 | 202 creation without awaiting generation, completion snapshot, 404/422 paths, retrieval while generating, SSE response headers and first frame |
+| Conversation API | `tests/api/test_conversations.py` | 8 | create/list/load, 201/202/404/409 contracts, persisted user and assistant turns, context history excluding the active task, conversation isolation, and legacy tasks without a conversation |
 | Migrations | `tests/integration/test_migrations.py` | 6 | fresh schema, pragmas, idempotent rerun, rollback, retry, newer/non-contiguous schema rejection |
 | Repository | `tests/integration/test_repository.py` | 24 | prompt immutability, ordering, idempotency, concurrent sequence allocation, stopped-task rejection, stale checkpoint/completion rejection, stale cleanup not changing newer task state, failed revision preserving committed answer, atomic cleanup, cancelled transaction recovery, history, reconstruction |
 | Recovery | `tests/integration/test_recovery.py` | 5 | active → `INTERRUPTED`, stop → `STOPPED`, drafts/committed answers retained, idempotence, startup-before-serving |
 | Generation + SSE | `tests/integration/test_sse.py` | 11 | initial snapshot, ordered token stream, independent subscribers, disconnect does not cancel, overflow → resync → snapshot recovery, heartbeat, checkpoints, partial failure, cancellation in a blocked chunk, shutdown cleanup, snapshot/token deduplication |
 | Live instructions + stop | `tests/integration/test_live_instructions.py` | 20 | replacement context and fencing, debounce coalescing, cleanup barrier, cancellation timeout, late stop finalization, failed replacement recovery, manual/repeated stop, idempotent HTTP acceptance, `NEW_TASK`, instruction limits, SSE ordering, stale failure/status suppression, stop with committed answer, supervisor start/timeout/duplicate handoff races, delayed handoff vs stop, stop-after-replacement-timeout cleanup, restart persistence, stale commit rejection |
+
+| UI static serving | `tests/api/test_ui_static.py` | 2 | root HTML shell served, required UI elements present, CSS/JS static assets served |
+| UI integration (static/API) | `tests/api/test_ui_integration.py` | 3 | frontend ES modules served, conversation/task API contracts used by the UI, safe rendering/module wiring checks |
+
 
 ## Phase 2 requirement traceability
 
@@ -49,7 +63,7 @@ constructed by the application in this phase.
 | Stale generation completion rejection | Implemented | `test_stale_generation_cannot_commit` and `test_current_revision_can_commit_and_stale_completion_is_ignored` |
 | Task retrieval during generation | Implemented | `test_task_retrieval_during_generation_reports_active_state` |
 | Server shutdown with an active worker | Implemented | `test_shutdown_with_active_worker_before_first_chunk`, plus immediate-shutdown reconciliation |
-| No real API calls in tests | Implemented | Only `MockAIProvider` is used; `test_phase_two_does_not_call_a_real_provider` proves the OpenAI path fails without network access |
+| No real API calls in tests | Implemented | The app constructs only `MockAIProvider`; OpenAI adapter tests inject a fake client. No test requires `OPENAI_API_KEY` or network access. |
 
 ## Phase 3 requirement traceability
 
@@ -70,7 +84,9 @@ constructed by the application in this phase.
 | Stop cleanup timeout then late completion | Implemented | `test_stop_timeout_stays_cancelling_then_late_cleanup_stops`; never claims `STOPPED` early |
 | Stop after an earlier replacement timeout | Implemented | `test_stop_after_replacement_timeout_finalizes_on_late_cleanup`; stop reason wins, so late provider cleanup finalizes `STOPPED` |
 | Instruction ordering vs stop | Implemented | Stop-after-instruction and instruction-after-stop paths in `test_manual_stop_...`; SQLite transaction order is the rule, with a delayed-handoff test |
-| Coordinator handoff race | Implemented | `test_instruction_during_supervisor_handoff_starts_latest_replacement`; an instruction accepted in the start-return window is not stranded |\n| Timeout handoff race | Implemented | `test_instruction_during_timeout_handoff_starts_latest_replacement`; an instruction accepted while the timed-out supervisor winds down still starts the latest replacement |\n| Duplicate coordinator handoff | Implemented | `test_duplicate_coordinator_handoff_does_not_cancel_replacement`; a delayed handoff for an already-current target does not cancel its worker, restart a completed task, or start a duplicate replacement |
+| Coordinator handoff race | Implemented | `test_instruction_during_supervisor_handoff_starts_latest_replacement`; an instruction accepted in the start-return window is not stranded |
+| Timeout handoff race | Implemented | `test_instruction_during_timeout_handoff_starts_latest_replacement`; an instruction accepted while the timed-out supervisor winds down still starts the latest replacement |
+| Duplicate coordinator handoff | Implemented | `test_duplicate_coordinator_handoff_does_not_cancel_replacement`; a delayed handoff for an already-current target does not cancel its worker, restart a completed task, or start a duplicate replacement |
 | Delayed handoff cannot revive stop | Implemented | `test_late_instruction_handoff_cannot_revive_a_stop`; target/stop flags stay monotonic |
 | Idempotent `client_instruction_id` | Implemented | Repository test plus HTTP test; one row, no second version bump, persisted classification wins |
 | `NEW_TASK` is explicit, not silent | Implemented | `test_instruction_validation_and_new_task_classification`; response advisory and immutable prompt |
@@ -78,6 +94,32 @@ constructed by the application in this phase.
 | SSE replacement and stop ordering | Implemented | `test_sse_reports_instruction_and_replacement_order`; live timeout tests assert `cancellation_timeout` and late `task_stopped` |
 | Restart persistence | Implemented | `test_recovery_keeps_instructions_committed_answer_and_draft` |
 | Independent subscribers / snapshot recovery | Implemented | Existing Phase 2 SSE suite remains green; new events use the same bounded bus |
+
+## Phase 5 requirement traceability
+
+| Requirement | Status | Location / notes |
+|---|---|---|
+| Real OpenAI Responses-API provider | Implemented, live call pending | `app/services/openai_provider.py`; `AsyncOpenAI.responses.create(..., stream=True)` only; no Chat Completions or Assistants API |
+| Official SDK, backend-only key | Implemented | `openai==1.93.0`; `SecretStr` setting; SDK imported only for `AI_PROVIDER=openai`; no key in HTML/JS/SQLite/responses/logs |
+| Safe provider failure handling | Implemented | `tests/unit/test_openai_provider.py`: auth, rate limit, quota, context length, timeout, connection, bad request, permission; mapped to stable `ProviderError` codes |
+| Cancellation and stream cleanup | Implemented | Provider test asserts cancellation re-raises and the stream is closed; coordinator cleanup/fencing unchanged |
+| Mock provider remains functional | Implemented | All mock/provider and orchestration suites pass unchanged |
+| Normal tests need no API key | Implemented | Suite runs offline; OpenAI tests use a fake client; no network in tests |
+| Multi-turn conversations persisted | Implemented | `tests/api/test_conversations.py`; `conversations` + `conversation_messages`; user/assistant turns survive reload |
+| Additive migration; legacy tasks valid | Implemented | Migration v2 adds tables and nullable `tasks.conversation_id`; migration tests and a legacy-task conversation test |
+| Context from local SQLite | Implemented | `test_conversation_context_includes_prior_committed_turns`; repository history ordered by `sequence_no` |
+| Exclude uncommitted drafts and active task | Implemented | History comes from committed `conversation_messages`; current task's own message is filtered from provider history |
+| Configurable history limit | Implemented | `CONVERSATION_HISTORY_LIMIT`; coordinator passes the most recent N messages |
+| No `previous_response_id` | Implemented | Provider request is fully reconstructed locally; `store=False`; adapter receives message history |
+| One active generation per conversation | Implemented | `POST /conversations/{id}/messages` returns **409** while a task is `GENERATING`, `UPDATE_PENDING`, `REVISING`, or `CANCELLING` |
+| Live instructions only affect the active task | Implemented | UI sends live updates to the existing task; conversation messages are separate |
+| Terminal task allows next message | Implemented | A completed/failed/stopped task permits a new task in the same conversation |
+| Existing task/SSE contracts preserved | Implemented | Task API and SSE tests are unchanged; conversation layer creates normal tasks |
+| Snapshot-authoritative UI, guarded token appends | Implemented | `token_delta` applied only on matching generation version and offset; otherwise snapshot refetch |
+| Safe Markdown without unsafe `innerHTML` | Implemented | `render.js` builds DOM via `createElement`/`textContent`; static UI tests check wiring |
+| ChatGPT-style UI, mobile, refresh recovery | Implemented | Conversation sidebar, composer modes, stop, live chips, mobile drawer, `sessionStorage` conversation ID |
+| Browser verification | Passed against mock provider | Headless Edge/CDP: streaming, instruction, stop, second turn, refresh restore, reopen, 390px drawer, no overflow, no console errors |
+| Live OpenAI verification | **Pending** | No API key configured; cannot be claimed. Verify separately with a valid `OPENAI_API_KEY` and `OPENAI_MODEL` |
 
 ## Notes on SSE and concurrency testing
 
@@ -132,3 +174,30 @@ the resulting event rather than sleeping for a guessed duration.
    committed answer, and the latest draft survive.
 9. When a provider ignores cancellation, confirm the task remains `CANCELLING`
    with an explicit `cancellation_timeout` SSE error and no replacement starts.
+
+## Manual Phase 5 checks
+
+Run with the default mock provider first; run the live OpenAI checks only when a
+valid key is configured.
+
+1. Copy `.env.example` to `.env` and keep `AI_PROVIDER=mock`.
+2. Start `python -m uvicorn app.main:app`. Open <http://127.0.0.1:8000/>.
+3. Send a first message. Confirm a conversation appears in the sidebar, the
+   assistant streams, and the answer renders as safe Markdown.
+4. While streaming, submit a live instruction. Confirm it appears in the active
+   turn, the old attempt is replaced, and a single coherent answer is committed.
+5. Press **Stop generating**. Confirm `CANCELLING` until cleanup, then `STOPPED`,
+   with the latest partial draft preserved.
+6. Send a second message after the first turn is terminal. Confirm the task is
+   new, the conversation is the same, and prior turns influence the mock answer.
+7. Reload the page. Confirm the selected conversation is restored from
+   `sessionStorage`, stored turns reload from SQLite, and no live token history is
+   replayed.
+8. Open an older conversation from the sidebar; confirm its messages and task
+   state load.
+9. At a narrow viewport (~390px), confirm the sidebar becomes a drawer, the page
+   has no horizontal overflow, and controls remain keyboard accessible.
+10. To verify the live provider: set `AI_PROVIDER=openai`, `OPENAI_API_KEY`, and
+    `OPENAI_MODEL` in `.env`, start the server, and repeat steps 3–8 with a small
+    `OPENAI_MAX_OUTPUT_TOKENS`. Confirm `GET /api/health` reports the model label
+    without any key. This live step is **pending** in the recorded verification.

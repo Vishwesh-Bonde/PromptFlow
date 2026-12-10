@@ -27,14 +27,13 @@ class Migration:
     statements: tuple[str, ...]
 
 
-@lru_cache(maxsize=1)
-def _schema_statements() -> tuple[str, ...]:
-    """Split schema.sql into complete statements.
+def _load_statements(filename: str) -> tuple[str, ...]:
+    """Split a SQL file into complete statements.
 
     ``sqlite3.complete_statement`` understands trigger bodies, so statements are
     accumulated line by line instead of naively splitting on semicolons.
     """
-    sql = (Path(__file__).with_name("schema.sql")).read_text(encoding="utf-8")
+    sql = (Path(__file__).with_name(filename)).read_text(encoding="utf-8")
     statements: list[str] = []
     buffer = ""
     for line in sql.splitlines(keepends=True):
@@ -45,12 +44,23 @@ def _schema_statements() -> tuple[str, ...]:
                 statements.append(statement)
             buffer = ""
     if buffer.strip():
-        raise MigrationError("schema.sql contains an incomplete SQL statement")
+        raise MigrationError(f"{filename} contains an incomplete SQL statement")
     return tuple(statements)
+
+
+@lru_cache(maxsize=1)
+def _schema_statements() -> tuple[str, ...]:
+    return _load_statements("schema.sql")
+
+
+@lru_cache(maxsize=1)
+def _schema_v2_statements() -> tuple[str, ...]:
+    return _load_statements("schema_v2.sql")
 
 
 SCHEMA_MIGRATIONS: tuple[Migration, ...] = (
     Migration(version=1, statements=_schema_statements()),
+    Migration(version=2, statements=_schema_v2_statements()),
 )
 LATEST_SCHEMA_VERSION = SCHEMA_MIGRATIONS[-1].version
 

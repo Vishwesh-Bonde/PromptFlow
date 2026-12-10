@@ -1,7 +1,8 @@
 # Live Instruction and Stop Flow
 
 This document describes the Phase 3 sequence for changing a task while its
-answer is still streaming. The durable rules live in SQLite; the coordinator's
+answer is still streaming, plus the Phase 5 rules that turn tasks into durable
+multi-turn conversations. The durable rules live in SQLite; the coordinator's
 runtime state is only an optimization for the current process.
 
 ## 1. Invariants
@@ -131,6 +132,25 @@ The replacement request contains:
 
 A partial draft from a cancelled, failed, or completed attempt is reference
 material. It is not treated as already committed output.
+
+### Conversation history in the request
+
+When the task belongs to a conversation, the request additionally contains
+prior **committed** conversation turns:
+
+- the coordinator reads `conversation_messages` for the conversation and takes
+  the most recent `CONVERSATION_HISTORY_LIMIT` rows;
+- the active task's own user message is excluded, because the current prompt is
+  supplied separately;
+- only `user` and `assistant` rows stored by a successful commit are included;
+  uncommitted drafts, failed attempts, and the in-flight answer never enter
+  history;
+- the provider receives an explicit message list. No `previous_response_id` is
+  used, so the same reconstruction works for mock and OpenAI providers.
+
+The live instruction/replacement path is unchanged: instructions apply to the
+current task only. A conversation message is never converted into a live
+instruction implicitly.
 
 ## 4. Fencing after invalidation
 
@@ -282,11 +302,77 @@ and checkpoints are live-only; a reconnect recovers from the snapshot.
   partial drafts are persisted, and startup recovery reconciles remaining active
   tasks as `INTERRUPTED` or `STOPPED` (if stop was requested).
 
-## 10. Files to read
+## 10. Multi-turn conversations
 
-- `app/core/generation_coordinator.py` — runtime, debounce, replacement, stop.
-- `app/database/repository.py` — atomic instruction/stop/replacement/fence SQL.
-- `app/core/context_builder.py` — replacement request composition.
+A conversation is a durable grouping of normal tasks. It does not change the
+generation engine.
+
+### Creating a turn
+
+`POST /api/conversations/{conversation_id}/messages`:
+
+1. rejects a non-existent conversation with **404**;
+2. rejects an active task in that conversation with **409** (`GENERATING`,
+   `UPDATE_PENDING`, `REVISING`, or `CANCELLING`);
+3. validates the prompt with the same size/blank rules as `POST /api/tasks`;
+4. in one transaction, inserts the `user` message with the next
+   `conversation_messages.sequence_no`, creates the task with
+   `conversation_id`, creates generation v1, and appends the task event;
+5. returns **202** with the conversation id, task id, task status, and generation
+   version;
+6. hands the task to the existing coordinator.
+
+Because the user message is inserted before the provider starts, even an
+instant provider cannot commit an assistant row out of order.
+
+### Committing the assistant turn
+
+The coordinator uses the existing fenced `commit_generation`. On success it:
+
+- commits `tasks.committed_answer` as before;
+- inserts exactly one `assistant` message for `(conversation_id, task_id)` in the
+  **same transaction**, using an idempotent insert.
+
+If the generation fails, is cancelled, or is stopped, no assistant message is
+inserted. The user message remains; the partial draft remains visible through
+the task snapshot, not through conversation history.
+
+### Reading a conversation
+
+`GET /api/conversations/{conversation_id}` returns:
+
+- the conversation summary (id, title, timestamps);
+- all stored messages in `sequence_no` order;
+- the latest task id and, when that task is active, its authoritative snapshot.
+
+`POST /api/conversations` creates an empty conversation (**201**).
+`GET /api/conversations` lists conversations by most recent update.
+
+The frontend creates a conversation on the first message rather than on page
+load, so abandoned "New chat" state does not accumulate empty rows.
+
+### Relationship to live instructions
+
+- While a turn is active, the UI sends live instructions to that task's existing
+  endpoint; it does not post another conversation message.
+- Once the task is terminal, the next conversation message starts a new task in
+  the same conversation and includes prior committed turns as context.
+- The task API and SSE protocol are unchanged; conversation routes are an
+  additive layer.
+
+## 11. Files to read
+
+- `app/core/generation_coordinator.py` — runtime, debounce, replacement, stop,
+  conversation history loading.
+- `app/database/repository.py` — atomic instruction/stop/replacement/fence SQL,
+  conversation/message persistence, assistant commit insertion.
+- `app/core/context_builder.py` — replacement request composition and history.
 - `app/core/instruction_classifier.py` — deterministic classification.
-- `app/core/task_manager.py` — API use cases and snapshot provenance.
+- `app/core/task_manager.py` — API use cases, snapshot provenance,
+  conversation-linked task creation.
+- `app/api/conversations.py` — conversation endpoints and active-turn guard.
+- `app/services/openai_provider.py` — OpenAI Responses streaming adapter.
+- `app/static/js/ui.js` — browser orchestration for turns and live instructions.
 - `tests/integration/test_live_instructions.py` — end-to-end race tests.
+- `tests/api/test_conversations.py` — conversation persistence, context, and
+  active-generation rules.

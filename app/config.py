@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     ai_provider: ProviderName = "mock"
     openai_api_key: SecretStr | None = None
     openai_model: str | None = None
+    openai_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
+    openai_max_output_tokens: int | None = Field(default=None, ge=1, le=200000)
+    conversation_history_limit: int = Field(default=20, ge=1, le=200)
 
     mock_stream_delay_ms: int = Field(default=40, ge=0, le=10_000)
     mock_stream_chunk_chars: int = Field(default=24, ge=1, le=2_000)

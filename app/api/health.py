@@ -1,7 +1,8 @@
 """Health endpoint: proves the process and database are usable.
 
-It deliberately reveals only the provider name and app version. No paths,
-environment variables, counts, or credentials are included.
+It deliberately reveals only the provider name, app version, and a non-secret
+model label. No paths, environment variables, counts, or credentials are
+included.
 """
 
 from __future__ import annotations
@@ -39,4 +40,9 @@ async def health(request: Request) -> HealthResponse:
         database="ok",
         provider=settings.ai_provider,
         version=__version__,
+        model=(
+            settings.openai_model
+            if settings.ai_provider == "openai"
+            else "Mock provider"
+        ),
     )

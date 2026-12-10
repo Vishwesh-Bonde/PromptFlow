@@ -50,8 +50,12 @@ class TaskManager:
             self._task_locks[task_id] = lock
         return lock
 
-    async def create_task(self, prompt: str) -> TaskCreatedResponse:
-        task, generation = await self._repository.create_task_with_generation(prompt)
+    async def create_task(
+        self, prompt: str, *, conversation_id: str | None = None
+    ) -> TaskCreatedResponse:
+        task, generation = await self._repository.create_task_with_generation(
+            prompt, conversation_id=conversation_id
+        )
         try:
             await self._coordinator.schedule_initial(task.id, generation.version)
         except Exception:

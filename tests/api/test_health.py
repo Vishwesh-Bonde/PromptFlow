@@ -28,6 +28,7 @@ async def test_health_reports_ready_without_secrets(
         "database": "ok",
         "provider": "mock",
         "version": __version__,
+        "model": "Mock provider",
     }
     assert str(settings.database_path) not in response.text
 

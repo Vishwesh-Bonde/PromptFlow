@@ -5,6 +5,7 @@ uvicorn==0.54.0
 pydantic==2.14.2
 pydantic-settings==2.16.2
 aiosqlite==0.22.1
+openai==1.93.0
 
 # Development and test dependencies (never needed to run the app)
 pytest==9.2.0

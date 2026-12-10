@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta
+      name="description"
+      content="PromptFlow — change the direction of an AI answer while it is still being generated."
+    />
+    <title>PromptFlow</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2310a37f'/%3E%3Cpath d='M9 21c4-1 6-4 7-10 1 6 3 9 7 10' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#composer-input">Skip to message composer</a>
+
+    <div id="app-shell" class="app-shell">
+      <aside id="sidebar" class="sidebar" aria-label="Conversation navigation">
+        <div class="sidebar-header">
+          <a class="brand" href="/" aria-label="PromptFlow home">
+            <span class="brand-mark" aria-hidden="true">PF</span>
+            <span class="brand-name">PromptFlow</span>
+          </a>
+          <button
+            id="sidebar-close-button"
+            class="icon-button sidebar-close"
+            type="button"
+            aria-label="Close sidebar"
+          >
+            &times;
+          </button>
+        </div>
+
+        <button id="new-chat-button" class="new-chat-button" type="button">
+          <span aria-hidden="true">+</span>
+          <span>New chat</span>
+        </button>
+
+        <nav class="conversation-nav" aria-label="Recent conversations">
+          <h2 class="sidebar-heading">Recent</h2>
+          <ul id="conversation-list" class="conversation-list"></ul>
+          <p id="conversation-list-empty" class="sidebar-empty">
+            No conversations yet. Start chatting to create one.
+          </p>
+        </nav>
+
+        <div class="sidebar-footer">
+          <button id="about-button" class="sidebar-link" type="button">
+            About PromptFlow
+          </button>
+          <p id="provider-badge" class="provider-badge">Checking provider…</p>
+        </div>
+      </aside>
+
+      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+      <main class="main" aria-label="Chat">
+        <header class="chat-header">
+          <button
+            id="sidebar-toggle"
+            class="icon-button"
+            type="button"
+            aria-label="Open sidebar"
+            aria-expanded="false"
+            aria-controls="sidebar"
+          >
+            &#9776;
+          </button>
+          <div class="chat-title-wrap">
+            <h1 id="conversation-title" class="chat-title">New chat</h1>
+            <p id="model-label" class="model-label">PromptFlow</p>
+          </div>
+          <p id="connection-status" class="connection-status" role="status" aria-live="polite">
+            <span id="connection-dot" class="connection-dot" aria-hidden="true"></span>
+            <span id="connection-text">Ready</span>
+          </p>
+        </header>
+
+        <div id="notice-region" class="notice-region" aria-live="polite"></div>
+
+        <section id="chat-scroll" class="chat-scroll" aria-label="Conversation">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-mark" aria-hidden="true">PF</div>
+            <h2>How can I help you today?</h2>
+            <p>
+              Ask anything. While PromptFlow is answering, you can send another
+              instruction to change the direction of the response.
+            </p>
+            <div id="example-prompts" class="example-prompts" aria-label="Example prompts">
+              <button type="button" data-example-prompt="Explain how server-sent events work in simple terms.">
+                Explain server-sent events
+              </button>
+              <button type="button" data-example-prompt="Write a short product update announcing a new chat feature.">
+                Draft a product update
+              </button>
+              <button type="button" data-example-prompt="Help me plan a small Python project for learning async programming.">
+                Plan a Python learning project
+              </button>
+            </div>
+          </div>
+
+          <div
+            id="message-list"
+            class="message-list"
+            role="log"
+            aria-label="Messages"
+          ></div>
+        </section>
+
+        <div class="composer-wrap">
+          <div id="live-status" class="live-status" role="status" aria-live="polite" hidden>
+            <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+            <span id="live-status-text">PromptFlow is responding…</span>
+          </div>
+          <form id="composer-form" class="composer" autocomplete="off">
+            <label class="sr-only" for="composer-input">Message PromptFlow</label>
+            <textarea
+              id="composer-input"
+              class="composer-input"
+              name="message"
+              rows="1"
+              placeholder="Message PromptFlow…"
+              aria-describedby="composer-help"
+            ></textarea>
+            <div class="composer-actions">
+              <button id="stop-button" class="stop-button" type="button" hidden>
+                Stop generating
+              </button>
+              <button id="send-button" class="send-button" type="submit" disabled>
+                Send
+              </button>
+            </div>
+          </form>
+          <p id="composer-help" class="composer-help">
+            Enter to send, Shift+Enter for a new line. PromptFlow can change its
+            answer while it is generating.
+          </p>
+        </div>
+      </main>
+    </div>
+
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+    <dialog id="about-dialog" class="about-dialog" aria-labelledby="about-title">
+      <h2 id="about-title">About PromptFlow</h2>
+      <p>
+        PromptFlow is a chat interface built around live instruction changes.
+        Send a message, then send another instruction while the answer is still
+        streaming to steer the response.
+      </p>
+      <p>
+        Your API key stays on the server. Conversation history is stored locally
+        in SQLite and survives refreshes and restarts.
+      </p>
+      <form method="dialog">
+        <button class="send-button" type="submit">Close</button>
+      </form>
+    </dialog>
+
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>

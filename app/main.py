@@ -11,10 +11,14 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app import __version__
+from app.api.conversations import router as conversations_router
 from app.api.events import router as events_router
 from app.api.health import router as health_router
 from app.api.tasks import router as tasks_router
@@ -28,6 +32,8 @@ from app.services.ai_provider import AIProvider
 from app.services.factory import create_provider
 
 logger = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 def create_app(
@@ -112,7 +118,15 @@ def create_app(
     app.state.settings = app_settings
     app.include_router(health_router)
     app.include_router(tasks_router)
+    app.include_router(conversations_router)
     app.include_router(events_router)
+
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.get("/", include_in_schema=False)
+    async def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
     return app
 
 
