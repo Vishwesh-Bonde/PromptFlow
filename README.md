@@ -24,14 +24,16 @@ starts a replacement generation.
 | 5 | OpenAI Responses provider and multi-turn conversations | Complete |
 | 6 | Hardening and extended testing | Planned |
 
-**159 automated offline tests passing**, plus **22/22 browser checks** in
+**160 automated offline tests passing**, plus **22/22 browser checks** in
 headless Edge against the mock provider.
 
 The deterministic mock provider remains the default. No test needs an API key,
-and the normal suite never contacts OpenAI. A live OpenAI request was **not**
-executed in this environment because no key was configured, so live-provider
-verification is pending and must be done separately with a valid
-`OPENAI_API_KEY` and `OPENAI_MODEL`.
+and the normal suite never contacts OpenAI. A live request was attempted with the
+configured key and model; OpenAI returned `credit_balance_exhausted` before any
+text streamed, so successful live streaming, multi-turn, stop, and live-instruction
+verification remain pending until the API account has credits. The app reports
+this safely as `openai_quota_error`, and the invalid-key path reports
+`openai_auth_error`.
 
 ## Key Features
 
@@ -560,7 +562,8 @@ Test coverage includes:
 The browser flow was verified in headless Edge against the mock provider
 (22/22 checks), including streaming, live instructions, stop, multi-turn
 history, refresh recovery, sidebar ordering, and the 390px mobile drawer. A live
-OpenAI response remains pending because no key was configured.
+OpenAI response remains pending because the configured API account has no
+credits; the app correctly records that condition as `openai_quota_error`.
 
 See:
 - `docs/testing.md`
@@ -583,10 +586,12 @@ See:
   `CANCELLING` and prevents replacement until cleanup finishes.
 - Failed replacements are not restarted automatically; submit another
   instruction to resume from the retained draft/committed answer.
-- The OpenAI adapter is implemented and covered with a fake SDK client, but a
-  live request was not run here because no API key was available. Verify it with
-  a valid `OPENAI_API_KEY` and `OPENAI_MODEL`; use a small
-  `OPENAI_MAX_OUTPUT_TOKENS` first.
+- The OpenAI adapter is implemented and covered with a fake SDK client. Live
+  requests were attempted with the configured key and model, but the account has
+  no credits (`credit_balance_exhausted`), so successful streaming and multi-turn
+  live verification remain pending. Use a small `OPENAI_MAX_OUTPUT_TOKENS` when
+  credits are available. On Python 3.14, `openai==2.54.0` is verified; `1.93.0`
+  and `1.109.1` fail while parsing streamed Responses events.
 - Conversation context is limited to the most recent
   `CONVERSATION_HISTORY_LIMIT` committed messages. Older turns remain stored and
   visible but are not sent to the provider.

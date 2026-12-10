@@ -18,9 +18,11 @@ The application constructs only `MockAIProvider` during normal tests. The OpenAI
 adapter is covered by unit tests that inject a fake SDK client, so request shape,
 stream handling, error mapping, cancellation, and cleanup are verified without
 importing credentials or touching the network. A live OpenAI request is **not**
-part of the suite and was not run in this environment.
+part of the suite. It was attempted manually with the configured key and model,
+but the account returned `credit_balance_exhausted` before any text streamed; the
+app recorded the safe `openai_quota_error`.
 
-## Current coverage (159 tests)
+## Current coverage (160 tests)
 
 | Area | File | Tests | What is verified |
 |---|---|---|---|
@@ -30,7 +32,7 @@ part of the suite and was not run in this environment.
 | Event bus | `tests/unit/test_event_bus.py` | 4 | independent subscriber queues, slow-subscriber overflow/resync, unsubscribe isolation, sequence advancement |
 | Mock provider | `tests/unit/test_mock_provider.py` | 3 | deterministic chunk order/content, failure after N chunks, cancellation at an event barrier |
 | Provider factory | `tests/unit/test_provider_factory.py` | 4 | mock construction, OpenAI key/model validation, lazy SDK import, clear configuration errors |
-| OpenAI provider | `tests/unit/test_openai_provider.py` | 13 | Responses API request shape, history conversion, delta streaming, completed/empty output, cancellation propagation, stream close, and safe error mapping (auth, rate limit, quota, context length, timeout, connection) |
+| OpenAI provider | `tests/unit/test_openai_provider.py` | 14 | Responses API request shape, history conversion, delta streaming, completed/empty output, cancellation propagation, stream close, and safe error mapping (auth, rate limit, quota/credits, context length, timeout, connection) |
 | Instruction classifier | `tests/unit/test_instruction_classifier.py` | 8 | all six deterministic kinds, repeated-call stability, safe default for blank input |
 | Health API | `tests/api/test_health.py` | 3 | 200 shape including provider/model label, no path/secret leakage, 503 when the database is unavailable |
 | Task API | `tests/api/test_tasks.py` | 9 | 202 creation without awaiting generation, completion snapshot, 404/422 paths, retrieval while generating, SSE response headers and first frame |
@@ -99,8 +101,8 @@ part of the suite and was not run in this environment.
 
 | Requirement | Status | Location / notes |
 |---|---|---|
-| Real OpenAI Responses-API provider | Implemented, live call pending | `app/services/openai_provider.py`; `AsyncOpenAI.responses.create(..., stream=True)` only; no Chat Completions or Assistants API |
-| Official SDK, backend-only key | Implemented | `openai==1.93.0`; `SecretStr` setting; SDK imported only for `AI_PROVIDER=openai`; no key in HTML/JS/SQLite/responses/logs |
+| Real OpenAI Responses-API provider | Implemented, successful live call pending | `app/services/openai_provider.py`; `AsyncOpenAI.responses.create(..., stream=True)` only; no Chat Completions or Assistants API |
+| Official SDK, backend-only key | Implemented | `openai==2.54.0` (Python 3.14-compatible); `SecretStr` setting; SDK imported only for `AI_PROVIDER=openai`; no key in HTML/JS/SQLite/responses/logs |
 | Safe provider failure handling | Implemented | `tests/unit/test_openai_provider.py`: auth, rate limit, quota, context length, timeout, connection, bad request, permission; mapped to stable `ProviderError` codes |
 | Cancellation and stream cleanup | Implemented | Provider test asserts cancellation re-raises and the stream is closed; coordinator cleanup/fencing unchanged |
 | Mock provider remains functional | Implemented | All mock/provider and orchestration suites pass unchanged |
@@ -119,7 +121,7 @@ part of the suite and was not run in this environment.
 | Safe Markdown without unsafe `innerHTML` | Implemented | `render.js` builds DOM via `createElement`/`textContent`; static UI tests check wiring |
 | ChatGPT-style UI, mobile, refresh recovery | Implemented | Conversation sidebar, composer modes, stop, live chips, mobile drawer, `sessionStorage` conversation ID |
 | Browser verification | Passed against mock provider | Headless Edge/CDP: streaming, instruction, stop, second turn, refresh restore, reopen, 390px drawer, no overflow, no console errors |
-| Live OpenAI verification | **Pending** | No API key configured; cannot be claimed. Verify separately with a valid `OPENAI_API_KEY` and `OPENAI_MODEL` |
+| Live OpenAI verification | **Partially verified; streaming pending** | Key/model configured. The request authenticated but failed with `credit_balance_exhausted`; the app recorded `openai_quota_error`. Invalid-key handling recorded `openai_auth_error`. Successful streaming, multi-turn, stop, and live-instruction checks remain pending until credits are available. |
 
 ## Notes on SSE and concurrency testing
 
@@ -178,7 +180,7 @@ the resulting event rather than sleeping for a guessed duration.
 ## Manual Phase 5 checks
 
 Run with the default mock provider first; run the live OpenAI checks only when a
-valid key is configured.
+valid key with available credits is configured.
 
 1. Copy `.env.example` to `.env` and keep `AI_PROVIDER=mock`.
 2. Start `python -m uvicorn app.main:app`. Open <http://127.0.0.1:8000/>.

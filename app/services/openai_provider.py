@@ -12,6 +12,7 @@ from typing import Any
 
 from openai import (
     APIConnectionError,
+    APIError,
     APIStatusError,
     APITimeoutError,
     AsyncOpenAI,
@@ -32,6 +33,14 @@ _SYSTEM_INSTRUCTIONS = (
 )
 
 
+_QUOTA_MARKERS = ("quota", "billing", "credit", "insufficient", "exhausted")
+
+
+def _is_quota_error(code: object, message: str) -> bool:
+    text = f"{code or ''} {message}".lower()
+    return any(marker in text for marker in _QUOTA_MARKERS)
+
+
 def _classify_api_status_error(exc: APIStatusError) -> ProviderError:
     status = getattr(exc, "status_code", None)
     message = str(exc).lower()
@@ -41,7 +50,7 @@ def _classify_api_status_error(exc: APIStatusError) -> ProviderError:
     if isinstance(exc, PermissionDeniedError) or status == 403:
         return ProviderError("openai_permission_error", "OpenAI denied access to the requested model or resource.")
     if isinstance(exc, RateLimitError) or status == 429:
-        if "quota" in message or "billing" in message or "insufficient_quota" in message:
+        if _is_quota_error(getattr(exc, "code", None), message):
             return ProviderError("openai_quota_error", "OpenAI quota or billing limit was reached.")
         return ProviderError("openai_rate_limit", "OpenAI rate limit was reached. Please try again shortly.")
     if isinstance(exc, BadRequestError) or status == 400:
@@ -151,6 +160,11 @@ class OpenAIProvider:
                     error = getattr(response, "error", None)
                     code = getattr(error, "code", None) or "openai_failed"
                     msg = getattr(error, "message", None) or "OpenAI generation failed."
+                    if _is_quota_error(code, msg if isinstance(msg, str) else ""):
+                        raise ProviderError(
+                            "openai_quota_error",
+                            "OpenAI quota or billing limit was reached.",
+                        )
                     # Never expose raw provider internals; map to safe message.
                     safe = "OpenAI generation failed."
                     if isinstance(code, str) and "context" in code:
@@ -172,6 +186,12 @@ class OpenAIProvider:
 
                 if event_type == "error":
                     message = getattr(event, "message", None)
+                    code = getattr(event, "code", None)
+                    if _is_quota_error(code, message if isinstance(message, str) else ""):
+                        raise ProviderError(
+                            "openai_quota_error",
+                            "OpenAI quota or billing limit was reached.",
+                        )
                     safe = "OpenAI streaming failed."
                     if isinstance(message, str) and "context" in message.lower():
                         safe = "The request was too large for the configured model."
@@ -204,6 +224,14 @@ class OpenAIProvider:
             raise ProviderError("openai_connection_error", "Could not connect to OpenAI.") from exc
         except APIStatusError as exc:
             raise _classify_api_status_error(exc) from exc
+        except APIError as exc:
+            message = str(exc)
+            if _is_quota_error(getattr(exc, "code", None), message):
+                raise ProviderError(
+                    "openai_quota_error",
+                    "OpenAI quota or billing limit was reached.",
+                ) from exc
+            raise ProviderError("openai_error", "OpenAI request failed.") from exc
         except Exception as exc:
             # Avoid leaking internals.
             raise ProviderError("openai_error", "OpenAI request failed.") from exc

@@ -197,6 +197,23 @@ async def test_rate_limit_error_is_classified() -> None:
 
 
 @pytest.mark.anyio
+async def test_credit_balance_error_is_classified_as_quota() -> None:
+    request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+    error = openai.APIError(
+        "You have no credits remaining.",
+        request=request,
+        body={"code": "credit_balance_exhausted"},
+    )
+    provider, _ = _provider_for(FakeResponses(error=error))
+
+    with pytest.raises(Exception) as caught:
+        await _collect(provider, GenerationRequest(prompt="hi"))
+
+    assert getattr(caught.value, "code", None) == "openai_quota_error"
+    assert "credit" not in str(caught.value).lower()
+
+
+@pytest.mark.anyio
 async def test_timeout_is_classified() -> None:
     request = httpx.Request("POST", "https://api.openai.com/v1/responses")
     provider, _ = _provider_for(FakeResponses(error=openai.APITimeoutError(request=request)))
