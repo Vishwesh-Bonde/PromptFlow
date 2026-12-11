@@ -2,19 +2,39 @@
 
 ## Commands
 
+### Backend and static checks
+
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m compileall -q app tests
+.\.venv\Scripts\python.exe -m compileall -q app tests e2e
+node --check app/static/app.js
+node --check app/static/js/api.js
+node --check app/static/js/events.js
 node --check app/static/js/ui.js
 node --check app/static/js/render.js
 node --check app/static/js/state.js
 ```
 
-The suite runs entirely offline against temporary SQLite databases. Async tests
-use anyio's first-party pytest plugin restricted to asyncio. No browser, network,
-API key, or paid service is involved.
+### Browser end-to-end tests
 
-The application constructs only `MockAIProvider` during normal tests. The OpenAI
+```powershell
+npm install
+npx playwright install chromium
+npm run test:e2e
+
+node --check playwright.config.js
+node --check e2e/global-setup.js
+node --check e2e/tests/helpers.js
+node --check e2e/tests/promptflow.spec.js
+```
+
+The pytest suite runs entirely offline against temporary SQLite databases. Async
+tests use anyio's first-party pytest plugin restricted to asyncio. The Playwright
+suite also runs offline against the mock provider and temporary SQLite databases;
+after the one-time Chromium download it needs no network, API key, or paid
+service.
+
+The pytest suite and browser E2E construct only `MockAIProvider`. The OpenAI
 adapter is covered by unit tests that inject a fake SDK client, so request shape,
 stream handling, error mapping, cancellation, and cleanup are verified without
 importing credentials or touching the network. A live OpenAI request is **not**
@@ -22,7 +42,7 @@ part of the suite. It was attempted manually with the configured key and model,
 but the account returned `credit_balance_exhausted` before any text streamed; the
 app recorded the safe `openai_quota_error`.
 
-## Current coverage (160 tests)
+## Current coverage (160 pytest + 11 browser E2E)
 
 | Area | File | Tests | What is verified |
 |---|---|---|---|
@@ -42,10 +62,57 @@ app recorded the safe `openai_quota_error`.
 | Recovery | `tests/integration/test_recovery.py` | 5 | active → `INTERRUPTED`, stop → `STOPPED`, drafts/committed answers retained, idempotence, startup-before-serving |
 | Generation + SSE | `tests/integration/test_sse.py` | 11 | initial snapshot, ordered token stream, independent subscribers, disconnect does not cancel, overflow → resync → snapshot recovery, heartbeat, checkpoints, partial failure, cancellation in a blocked chunk, shutdown cleanup, snapshot/token deduplication |
 | Live instructions + stop | `tests/integration/test_live_instructions.py` | 20 | replacement context and fencing, debounce coalescing, cleanup barrier, cancellation timeout, late stop finalization, failed replacement recovery, manual/repeated stop, idempotent HTTP acceptance, `NEW_TASK`, instruction limits, SSE ordering, stale failure/status suppression, stop with committed answer, supervisor start/timeout/duplicate handoff races, delayed handoff vs stop, stop-after-replacement-timeout cleanup, restart persistence, stale commit rejection |
-
 | UI static serving | `tests/api/test_ui_static.py` | 2 | root HTML shell served, required UI elements present, CSS/JS static assets served |
 | UI integration (static/API) | `tests/api/test_ui_integration.py` | 3 | frontend ES modules served, conversation/task API contracts used by the UI, safe rendering/module wiring checks |
+| Browser E2E | `e2e/tests/promptflow.spec.js` | 11 | Playwright Chromium: conversation creation/sidebar, progressive streaming, multi-turn/reopen, live instruction replacement, stop/recovery, active/completed refresh, sidebar ordering/navigation, mock-provider failure/recovery, desktop/mobile layout |
 
+## Automated browser E2E
+
+The browser suite uses **Playwright Test** with the bundled Chromium browser. It
+drives the real frontend, API, SSE stream, coordinator, and SQLite persistence
+through a real browser. It never uses the OpenAI provider.
+
+`e2e/global-setup.js` starts two temporary Uvicorn servers and returns a teardown
+that stops them and removes their data:
+
+- **Normal server** on port `8050` with a deliberately slow mock stream so token
+  growth, stop, live replacement, and refresh-during-generation are observable.
+- **Failure server** on port `8051` with the mock provider configured to fail a
+  conversation's first turn after two chunks, then stream later turns normally.
+  This exercises the safe provider-error UI and a successful recovery turn.
+
+`e2e/server.py` uses an isolated SQLite database under ignored `e2e/.tmp/` and
+constructs `Settings(_env_file=None, ai_provider="mock", ...)`. The launcher runs
+from that temporary data directory, so the module-level app import cannot read
+the project's `.env`, and a developer's provider or OpenAI credentials cannot
+affect the served app. The test teardown stops both processes and deletes the
+temporary database directory.
+
+Covered workflows:
+
+| Workflow | Browser assertions |
+|---|---|
+| Conversation creation | First message creates a sidebar entry, marks it active, and persists user/assistant turns |
+| Message generation | Live token text grows, then the final answer appears and the task is `COMPLETED` |
+| Multi-turn conversation | Two user/assistant pairs remain in order; the conversation can be reopened from the sidebar |
+| Live instruction replacement | Instruction is accepted while streaming; snapshot shows `instruction_accepted`, `generation_cancelled`, replacement start/completion, one committed assistant turn, and the updated instruction in the answer |
+| Stop generation | UI reports the stop, task becomes `STOPPED`, partial draft remains in the snapshot, no assistant message is committed, and a later message succeeds |
+| Refresh restoration | Reload during streaming restores the live task; reload after completion restores history |
+| Sidebar/navigation | Three conversations are ordered newest-first and switching shows the correct history |
+| Provider failure | Mock failure shows a safe error toast and commits no assistant message; the next turn in the same conversation completes |
+| Responsive layout | Desktop sidebar is visible; 390px drawer opens/closes; no horizontal overflow |
+
+Tests wait for observable API state, SSE-driven DOM changes, and DOM text growth.
+They do not use fixed sleeps.
+
+Known limitations:
+
+- Chromium is the only configured browser project.
+- Tests run with one worker because they share the two mock servers.
+- The failure error is intentionally transient (toast); failed turns do not
+  persist an assistant error message.
+- Real OpenAI streaming remains unverified because the account has no credits.
+- There is no visual-regression or accessibility-audit automation yet.
 
 ## Phase 2 requirement traceability
 
@@ -120,7 +187,7 @@ app recorded the safe `openai_quota_error`.
 | Snapshot-authoritative UI, guarded token appends | Implemented | `token_delta` applied only on matching generation version and offset; otherwise snapshot refetch |
 | Safe Markdown without unsafe `innerHTML` | Implemented | `render.js` builds DOM via `createElement`/`textContent`; static UI tests check wiring |
 | ChatGPT-style UI, mobile, refresh recovery | Implemented | Conversation sidebar, composer modes, stop, live chips, mobile drawer, `sessionStorage` conversation ID |
-| Browser verification | Passed against mock provider | Headless Edge/CDP: streaming, instruction, stop, second turn, refresh restore, reopen, 390px drawer, no overflow, no console errors |
+| Browser verification | Passed with automated Playwright + mock provider | `e2e/tests/promptflow.spec.js`: 11 Chromium tests covering streaming, instruction replacement, stop, multi-turn, active/completed refresh, sidebar ordering/navigation, provider failure/recovery, and 390px drawer/overflow. Replaces the earlier manual headless Edge check. |
 | Live OpenAI verification | **Partially verified; streaming pending** | Key/model configured. The request authenticated but failed with `credit_balance_exhausted`; the app recorded `openai_quota_error`. Invalid-key handling recorded `openai_auth_error`. Successful streaming, multi-turn, stop, and live-instruction checks remain pending until credits are available. |
 
 ## Notes on SSE and concurrency testing

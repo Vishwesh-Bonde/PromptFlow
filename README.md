@@ -24,8 +24,8 @@ starts a replacement generation.
 | 5 | OpenAI Responses provider and multi-turn conversations | Complete |
 | 6 | Hardening and extended testing | Planned |
 
-**160 automated offline tests passing**, plus **22/22 browser checks** in
-headless Edge against the mock provider.
+**160 automated offline pytest tests passing**, plus **11 Playwright Chromium
+browser E2E tests** against the mock provider.
 
 The deterministic mock provider remains the default. No test needs an API key,
 and the normal suite never contacts OpenAI. A live request was attempted with the
@@ -134,16 +134,17 @@ flowchart TD
 | Frontend | Vanilla HTML/CSS/JavaScript ES modules (no build step) |
 | Configuration | pydantic-settings, `.env` |
 | AI SDK | Official OpenAI Python SDK (optional, lazy import) |
-| Testing | pytest, AnyIO, HTTPX |
+| Testing | pytest, AnyIO, HTTPX; Playwright Test (Chromium browser E2E) |
 | Server | Uvicorn |
 
 ## Requirements
 
 - Python 3.11 or newer
 - SQLite (included with Python)
+- Node.js 20+ and npm (browser E2E tests and frontend syntax checks)
 - No API key required for the default mock provider
 
-Verified with Python **3.14.7**.
+Verified with Python **3.14.7** and Node.js **24.20.0**.
 
 ## Getting Started
 
@@ -518,6 +519,13 @@ app/
   database/repository.py   all SQL and conversation/message persistence
   schemas/task.py          request/response models and size checks
   static/                  vanilla HTML/CSS/ES-module chat UI
+e2e/
+  server.py                isolated mock-provider server for Playwright
+  global-setup.js          starts/stops both temporary servers and cleans up
+  tests/                   browser workflows and shared helpers
+playwright.config.js       global setup + Chromium project
+package.json               Playwright scripts and dev dependency
+package-lock.json          locked Node dependency tree
 tests/
   unit/                    state, config, validation, events, providers, classifier
   api/                     health, tasks, conversations, static UI contracts
@@ -535,17 +543,25 @@ README.md
 
 ## Running Tests
 
+### Backend and static checks
+
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m compileall -q app tests
+.\.venv\Scripts\python.exe -m compileall -q app tests e2e
+node --check app/static/app.js
+node --check app/static/js/api.js
+node --check app/static/js/events.js
+node --check app/static/js/ui.js
+node --check app/static/js/render.js
+node --check app/static/js/state.js
 ```
 
-The suite uses temporary SQLite files and anyio's asyncio backend. It never
+The pytest suite uses temporary SQLite files and anyio's asyncio backend. It never
 contacts a real AI provider and needs no credentials. The OpenAI provider is
 tested with a fake SDK client, so request handling, error mapping, cancellation,
 and cleanup are covered without network access.
 
-Test coverage includes:
+Backend/static coverage includes:
 
 - State transitions and validation
 - Database migrations and recovery
@@ -559,11 +575,39 @@ Test coverage includes:
 - OpenAI provider request shape, streaming, and safe errors
 - Static UI contracts and safe rendering
 
-The browser flow was verified in headless Edge against the mock provider
-(22/22 checks), including streaming, live instructions, stop, multi-turn
-history, refresh recovery, sidebar ordering, and the 390px mobile drawer. A live
-OpenAI response remains pending because the configured API account has no
-credits; the app correctly records that condition as `openai_quota_error`.
+### Browser E2E
+
+```powershell
+npm install
+npx playwright install chromium
+npm run test:e2e
+```
+
+The Playwright suite uses the bundled Chromium browser and starts two isolated
+Uvicorn servers with the mock provider and temporary SQLite databases under
+ignored `e2e/.tmp/`. It needs no OpenAI key or network after the one-time browser
+download. The normal server uses a deliberately slow stream so progressive
+tokens, live instruction replacement, stop, and refresh-during-generation are
+observable; the failure server fails a conversation's first turn after two
+chunks, then streams the next turn normally so recovery is verified. The setup
+teardown stops both servers and removes the temporary databases.
+
+The **11 browser tests** cover:
+
+- conversation creation and sidebar entry
+- progressive streaming and the final answer
+- multi-turn ordering and reopening a conversation
+- live instruction replacement
+- stop with a partial draft and later recovery
+- refresh during active generation and after completion
+- sidebar ordering and navigation
+- safe provider failure and recovery on the next turn
+- desktop layout and the 390px mobile drawer/overflow
+
+Tests wait for API state, SSE-driven DOM updates, and text growth rather than
+fixed sleeps. A live OpenAI response remains pending because the configured API
+account has no credits; the app correctly records that condition as
+`openai_quota_error`.
 
 See:
 - `docs/testing.md`
@@ -592,6 +636,10 @@ See:
   live verification remain pending. Use a small `OPENAI_MAX_OUTPUT_TOKENS` when
   credits are available. On Python 3.14, `openai==2.54.0` is verified; `1.93.0`
   and `1.109.1` fail while parsing streamed Responses events.
+- Browser E2E is Chromium-only, runs one worker against the mock provider, and
+  does not cover live OpenAI streaming, visual regression, or accessibility
+  auditing. Provider failures are surfaced as transient toasts; failed turns
+  persist only the user message.
 - Conversation context is limited to the most recent
   `CONVERSATION_HISTORY_LIMIT` committed messages. Older turns remain stored and
   visible but are not sent to the provider.

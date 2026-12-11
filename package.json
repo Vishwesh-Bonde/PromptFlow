@@ -1,0 +1,16 @@
+{
+  "name": "promptflow",
+  "private": true,
+  "description": "Local browser end-to-end tests for PromptFlow",
+  "scripts": {
+    "test:e2e": "playwright test",
+    "test:e2e:headed": "playwright test --headed",
+    "test:e2e:install": "playwright install chromium"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}
