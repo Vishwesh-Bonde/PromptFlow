@@ -13,7 +13,7 @@ starts a replacement generation.
 
 ## Current Status
 
-<sub>Version: `0.3.0`</sub>
+<sub>Version: `0.4.0`</sub>
 
 | Phase | Implementation | Status |
 |---|---|---|
@@ -22,9 +22,9 @@ starts a replacement generation.
 | 3 | Live instructions, cancellation, replacement, manual stop | Complete |
 | 4 | Browser interface | Complete |
 | 5 | OpenAI Responses provider and multi-turn conversations | Complete |
-| 6 | Hardening and extended testing | Planned |
+| 6 | Hardening, auth, limits, backups, CI, and deployment docs | Complete (6.1) |
 
-**160 automated offline pytest tests passing**, plus **11 Playwright Chromium
+**184 automated offline pytest tests passing**, plus **12 Playwright Chromium
 browser E2E tests** against the mock provider.
 
 The deterministic mock provider remains the default. No test needs an API key,
@@ -63,6 +63,14 @@ this safely as `openai_quota_error`, and the invalid-key path reports
 - **Persistent Storage:** Stores tasks, instructions, generations, conversations,
   and durable events in SQLite.
 - **Startup Recovery:** Reconciles interrupted tasks after application restart.
+- **Optional Authentication:** Operator-issued access tokens, HttpOnly sessions,
+  CSRF protection, per-user ownership, and bearer-token API access.
+- **Abuse and Spend Controls:** Request-body limits, per-user/process concurrency
+  caps, in-memory rate limits, daily quotas, SSE connection limits, bounded
+  output tokens, and context-size checks.
+- **Operational Hardening:** Trusted hosts, security headers, CORS allowlist,
+  request IDs, structured access logs, health probes, and SQLite backup/restore
+  tooling.
 - **Deterministic Testing:** Uses asynchronous event barriers to test concurrency
   and cancellation.
 
@@ -190,7 +198,7 @@ Expected health response:
   "status": "ok",
   "database": "ok",
   "provider": "mock",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "model": "Mock provider"
 }
 ```
@@ -271,7 +279,7 @@ Configure the application through environment variables or `.env`. See
 | `OPENAI_API_KEY` | Empty | Backend-only secret; required only for `openai` |
 | `OPENAI_MODEL` | Empty | Configurable model name; required only for `openai` |
 | `OPENAI_TIMEOUT_SECONDS` | `120` | OpenAI request/stream timeout |
-| `OPENAI_MAX_OUTPUT_TOKENS` | Empty | Optional OpenAI output-token cap |
+| `OPENAI_MAX_OUTPUT_TOKENS` | `2048` | Bounded OpenAI output-token cap |
 | `CONVERSATION_HISTORY_LIMIT` | `20` | Max prior committed messages included as context |
 | `MOCK_STREAM_DELAY_MS` | `40` | Delay between mock chunks |
 | `MOCK_STREAM_CHUNK_CHARS` | `24` | Characters per mock chunk |
@@ -282,22 +290,71 @@ Configure the application through environment variables or `.env`. See
 | `CHECKPOINT_INTERVAL_MS` | `500` | Draft checkpoint interval |
 | `MAX_PROMPT_CHARS` | `12000` | Maximum prompt length |
 | `MAX_INSTRUCTION_CHARS` | `6000` | Maximum instruction length |
+| `MAX_CONTEXT_CHARS` | `120000` | Reject oversized reconstructed provider context |
 | `MAX_INSTRUCTIONS_PER_TASK` | `100` | Maximum instructions per task |
 | `PROVIDER_TIMEOUT_SECONDS` | `120` | Provider timeout |
 | `CANCELLATION_TIMEOUT_SECONDS` | `5` | Cancellation cleanup timeout |
 | `SSE_QUEUE_SIZE` | `256` | Per-subscriber event queue size |
 | `SSE_HEARTBEAT_SECONDS` | `15` | SSE heartbeat interval |
+| `ENVIRONMENT` | `development` | `development`, `test`, or `production` |
+| `AUTH_REQUIRED` | `false` | Require authentication (mandatory in production) |
+| `AUTH_TOKENS` | Empty | JSON object mapping user IDs to access tokens |
+| `AUTH_SESSION_TTL_SECONDS` | `28800` | Session lifetime |
+| `AUTH_COOKIE_SECURE` | `false` | Secure cookie flag (mandatory in production) |
+| `AUTH_COOKIE_NAME` | `promptflow_session` | Session cookie name |
+| `TRUSTED_HOSTS` | localhost/testserver | JSON list of accepted `Host` values |
+| `CORS_ALLOWED_ORIGINS` | Empty | JSON list of exact browser origins |
+| `HTTPS_ONLY` | `false` | Emit HSTS and require HTTPS deployment |
+| `ENABLE_DOCS` | `true` | Serve `/docs`, `/redoc`, and `/openapi.json` |
+| `MAX_REQUEST_BODY_BYTES` | `262144` | Pre-parse request-body limit |
+| `MAX_CONCURRENT_GENERATIONS` | `8` | Process-wide provider-call cap |
+| `MAX_ACTIVE_GENERATIONS_PER_USER` | `4` | Per-user active-generation cap |
+| `MAX_SSE_CONNECTIONS_PER_USER` | `8` | Per-user concurrent SSE cap |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | In-memory rate-limit window |
+| `RATE_LIMIT_GENERATION_REQUESTS` | `20` | Generation starts per user/window |
+| `RATE_LIMIT_INSTRUCTION_REQUESTS` | `60` | Instructions/stops per user/window |
+| `RATE_LIMIT_CONVERSATION_REQUESTS` | `30` | Conversation creates per user/window |
+| `RATE_LIMIT_AUTH_ATTEMPTS` | `10` | Login attempts per client/window |
+| `GENERATION_QUOTA_PER_DAY` | `500` | Daily generation starts per user |
 
 Starting with `AI_PROVIDER=openai` without a key or model fails at startup with a
 clear configuration error. Keys are never sent to the frontend, logged, or stored
 in SQLite. `.env` is git-ignored; only placeholder values appear in
 `.env.example`.
 
+Production startup requires `AUTH_REQUIRED=true`, at least one valid
+`AUTH_TOKENS` entry, `AUTH_COOKIE_SECURE=true`, and non-wildcard trusted
+hosts/CORS settings. See [docs/security.md](docs/security.md) and
+[docs/deployment.md](docs/deployment.md).
+
+### Enabling Authentication
+
+```dotenv
+ENVIRONMENT=production
+AUTH_REQUIRED=true
+AUTH_TOKENS={"owner":"<a random token of at least 24 characters>"}
+AUTH_COOKIE_SECURE=true
+HTTPS_ONLY=true
+TRUSTED_HOSTS=["promptflow.example.com"]
+```
+
+The browser shows a sign-in screen and receives an HttpOnly session cookie. API
+clients can instead send `Authorization: Bearer <token>`. Browser writes using a
+session cookie require the CSRF header returned by `/api/auth/status` or login.
+In-memory sessions and limits are single-process and reset on restart.
+
 ## API Reference
+
+Authentication endpoints and protected resource endpoints:
 
 | Method | Endpoint | Description |
 |---|---|---|
+| `POST` | `/api/auth/login` | Exchange an access token for a session cookie |
+| `GET` | `/api/auth/status` | Session status and CSRF token |
+| `POST` | `/api/auth/logout` | Invalidate the current session |
 | `GET` | `/api/health` | Process and database health; provider and model label, never secrets |
+| `GET` | `/api/health/live` | Minimal liveness probe |
+| `GET` | `/api/health/ready` | Minimal SQLite readiness probe |
 | `POST` | `/api/conversations` | Create an empty conversation; returns **201** |
 | `GET` | `/api/conversations` | List conversations, most recently updated first |
 | `GET` | `/api/conversations/{conversation_id}` | Conversation summary, stored messages, active task ID and snapshot |
@@ -307,6 +364,10 @@ in SQLite. `.env` is git-ignored; only placeholder values appear in
 | `POST` | `/api/tasks/{task_id}/instructions` | Submit a live instruction; returns **202** without waiting for replacement |
 | `POST` | `/api/tasks/{task_id}/stop` | Stop an active generation; `CANCELLING` until cleanup finishes |
 | `GET` | `/api/tasks/{task_id}/events` | Subscribe to SSE events |
+
+When `AUTH_REQUIRED=true`, all task/conversation/SSE endpoints require a valid
+session cookie or bearer token and enforce per-user ownership. A cross-user
+request returns `404`.
 
 ### Create a Conversation and Send a Message
 
@@ -497,7 +558,12 @@ app/
   api/health.py            health endpoint (provider + model label)
   api/tasks.py             create/snapshot/instruction/stop endpoints
   api/conversations.py     create/list/load conversations, send a message
+  api/auth.py              login, status, logout, and session cookie lifecycle
   api/events.py            SSE endpoint and frame generator
+  security/auth.py         access tokens, sessions, CSRF, principals
+  security/rate_limit.py   in-process fixed-window limiter
+  security/limits.py       request, concurrency, and quota admission
+  middleware.py            body limits, request IDs, headers, access logs
   core/state.py            lifecycle enums and transition tables
   core/errors.py           domain exceptions
   core/clock.py            UTC timestamps
@@ -512,12 +578,18 @@ app/
   services/openai_provider.py OpenAI Responses API adapter (lazy import)
   services/factory.py      provider selection and key/model validation
   database/connection.py   aiosqlite lifecycle and cancellation-safe transactions
-  database/migrations.py   transactional migrations (v1 tasks, v2 conversations)
+  database/migrations.py   transactional migrations (v1–v4)
   database/schema.sql      schema (migration 1)
   database/schema_v2.sql   conversations/messages + tasks.conversation_id (v2)
+  database/schema_v3.sql   one active generation per conversation (v3)
+  database/schema_v4.sql   owner_id columns and indexes (v4)
+  database/backup.py       validated SQLite backup/restore helpers
   database/records.py      typed row records
   database/repository.py   all SQL and conversation/message persistence
   schemas/task.py          request/response models and size checks
+  schemas/auth.py          authentication request/response models
+scripts/backup_db.py       CLI backup entry point
+scripts/restore_db.py      CLI restore entry point
   static/                  vanilla HTML/CSS/ES-module chat UI
 e2e/
   server.py                isolated mock-provider server for Playwright
@@ -534,10 +606,18 @@ tests/
 docs/architecture.md       component design, state table, fencing/recovery, SSE,
                            conversations, OpenAI provider, frontend
 docs/live-instruction-flow.md  replacement/stop sequence, context, conversations
+docs/security.md           auth, ownership, limits, headers, limitations
+docs/deployment.md         production, proxy, monitoring, backup/restore
 docs/testing.md            coverage and traceability
+.github/workflows/ci.yml   backend, browser, and dependency CI
+.github/dependabot.yml     weekly dependency updates
+SECURITY.md                vulnerability reporting and scope
+CONTRIBUTING.md            development and review expectations
+LICENSE                    MIT license
 .env.example
 .gitignore
 requirements.txt
+requirements-dev.txt
 README.md
 ```
 
@@ -546,7 +626,9 @@ README.md
 ### Backend and static checks
 
 ```powershell
+.\.venv\Scripts\python.exe -m ruff check .
 .\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pip_audit -r requirements.txt
 .\.venv\Scripts\python.exe -m compileall -q app tests e2e
 node --check app/static/app.js
 node --check app/static/js/api.js
@@ -572,6 +654,10 @@ Backend/static coverage includes:
 - Manual stop and race conditions
 - SSE ordering and queue overflow
 - Conversation persistence, history context, and active-turn rules
+- Session auth, CSRF, bearer access, cross-user authorization, and expiry
+- Per-user active limits, process concurrency, daily quotas, and SSE caps
+- Pre-parse body limits, trusted hosts, security headers, and production checks
+- SQLite backup validation, overwrite protection, and restore snapshots
 - OpenAI provider request shape, streaming, and safe errors
 - Static UI contracts and safe rendering
 
@@ -583,16 +669,17 @@ npx playwright install chromium
 npm run test:e2e
 ```
 
-The Playwright suite uses the bundled Chromium browser and starts two isolated
+The Playwright suite uses the bundled Chromium browser and starts three isolated
 Uvicorn servers with the mock provider and temporary SQLite databases under
 ignored `e2e/.tmp/`. It needs no OpenAI key or network after the one-time browser
 download. The normal server uses a deliberately slow stream so progressive
 tokens, live instruction replacement, stop, and refresh-during-generation are
 observable; the failure server fails a conversation's first turn after two
-chunks, then streams the next turn normally so recovery is verified. The setup
-teardown stops both servers and removes the temporary databases.
+chunks, then streams the next turn normally so recovery is verified; the auth
+server requires an access token and exercises the browser sign-in/sign-out flow.
+The setup teardown stops all servers and removes the temporary databases.
 
-The **11 browser tests** cover:
+The **12 browser tests** cover:
 
 - conversation creation and sidebar entry
 - progressive streaming and the final answer
@@ -602,6 +689,7 @@ The **11 browser tests** cover:
 - refresh during active generation and after completion
 - sidebar ordering and navigation
 - safe provider failure and recovery on the next turn
+- browser login, authenticated API use, session refresh, and logout
 - desktop layout and the 390px mobile drawer/overflow
 
 Tests wait for API state, SSE-driven DOM updates, and text growth rather than
@@ -617,9 +705,16 @@ See:
 ## Known Limitations
 
 - Single-process architecture; do not run multiple Uvicorn workers.
-- SQLite is intended for this local project, not horizontal scaling.
-- No authentication or multi-tenancy. Conversations are local to the SQLite
-  file.
+- SQLite is intended for a single host, not horizontal scaling or a network
+  filesystem.
+- Authentication is operator-issued access tokens. There is no registration,
+  password login, MFA, RBAC, admin console, or per-user provider key management.
+- Sessions, rate limits, and quotas are in process memory. A restart signs users
+  out and resets counters; they are not shared between workers or replicas.
+- Rows created before auth was added are owned by `local` and are hidden from
+  authenticated users unless migrated deliberately.
+- No persistent security audit log and no automated backup scheduler. Backups
+  created by the project are not encrypted.
 - No vector search, embeddings, RAG, or multi-agent workflows.
 - No `Last-Event-ID` replay; reconnect using the task snapshot.
 - Token deltas can be missing after reconnect until the next checkpoint or the
@@ -640,6 +735,10 @@ See:
   does not cover live OpenAI streaming, visual regression, or accessibility
   auditing. Provider failures are surfaced as transient toasts; failed turns
   persist only the user message.
+- PromptFlow has not been validated against live OpenAI streaming, multi-turn,
+  stop, or live-instruction flows because the configured account has no credits.
+  Mock-mode and fake-SDK coverage is complete, but live-provider production
+  readiness remains conditional on a funded validation run.
 - Conversation context is limited to the most recent
   `CONVERSATION_HISTORY_LIMIT` committed messages. Older turns remain stored and
   visible but are not sent to the provider.
@@ -656,4 +755,13 @@ See:
 - [x] Phase 3 — Live instruction replacement and safe cancellation
 - [x] Phase 4 — Browser-based interface
 - [x] Phase 5 — OpenAI Responses provider and multi-turn conversations
-- [ ] Phase 6 — Hardening, full documentation, and interview preparation
+- [x] Phase 6.1 — Security hardening, limits, backups, CI, and deployment docs
+- [ ] Optional next: live-provider validation, shared coordination for multiple
+  workers, and a persistent audit/metrics backend
+
+## License
+
+MIT; see [LICENSE](LICENSE). The repository did not contain a license file or
+copyright metadata before Phase 6.1. MIT was selected explicitly to allow public
+use and contribution. If this project is intended to remain proprietary, replace
+the license before publishing it or accepting outside contributions.

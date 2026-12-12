@@ -1,11 +1,12 @@
 # PromptFlow Architecture
 
-> Status: **Phase 5 complete** — multi-turn SQLite-backed conversations, the
-> ChatGPT-style browser UI, and the optional OpenAI Responses-API provider.
+> Status: **Phase 6.1 complete** — the Phase 5 application plus optional
+> access-token authentication, per-user ownership, request/admission limits,
+> HTTP hardening, health probes, SQLite backup/restore, and deployment docs.
 > Phases 2–3 remain unchanged: version-fenced generation, live instructions,
 > debounce, safe replacement, manual stop, and the bounded SSE event system. The
 > deterministic mock provider is still the default and the only provider used by
-> the automated suite.
+> the automated suite. Authentication can be disabled for local development.
 
 ## 1. Process model
 
@@ -15,12 +16,15 @@ PromptFlow is a **single-process** application:
 - one FastAPI app,
 - one long-lived `aiosqlite` connection,
 - one in-memory runtime registry containing worker handles, locks, and SSE
-  subscriber queues.
+  subscriber queues;
+- one in-memory authentication/session store and fixed-window rate/quota state.
 
-Multiple worker processes are **not supported**. In-memory coordination is
-process-local, so two processes could both try to run a generation for the same
-task. SQLite is the durable source of truth; in-memory objects are only
-operational state for the current process.
+Multiple worker processes are **not supported**. In-memory coordination,
+sessions, rate limits, and quotas are process-local, so two processes could both
+try to run a generation for the same task or grant independent quotas. SQLite is
+the durable source of truth for application data; in-memory objects are only
+operational state for the current process. Use one worker even when authentication
+is enabled.
 
 ## 2. Components
 
@@ -31,7 +35,12 @@ operational state for the current process.
 | `app/api/health.py` | dependency health check plus non-secret provider/model label | 1, 5 |
 | `app/api/tasks.py` | create task, instruction, stop, and snapshot endpoints | 2–3 |
 | `app/api/conversations.py` | create/list/load conversations, persist a user turn as a normal task, enforce one active generation | 5 |
-| `app/api/events.py` | SSE endpoint, snapshot ordering, draft dedup, heartbeat, subscriber cleanup | 2–3 |
+| `app/api/events.py` | SSE endpoint, snapshot ordering, draft dedup, heartbeat, subscriber cleanup, per-owner connection cap | 2–3, 6.1 |
+| `app/api/auth.py` | token exchange, session status/CSRF token, logout, login throttling | 6.1 |
+| `app/security/auth.py` | constant-time access tokens, opaque session store, bearer/cookie principals, CSRF checks | 6.1 |
+| `app/security/limits.py` | request throttling, generation admission, daily quotas, process/user concurrency | 6.1 |
+| `app/middleware.py` | body-size enforcement, request IDs, security headers, access logging, safe errors | 6.1 |
+| `app/database/backup.py` | online SQLite backup, integrity validation, forced restore with pre-restore snapshot | 6.1 |
 | `app/core/task_manager.py` | task-level use cases, classification, snapshot/draft provenance, conversation-linked creation | 2–5 |
 | `app/core/generation_coordinator.py` | worker lifecycle, streaming, debounce, replacement, stop cleanup, fencing, history loading, shutdown | 2–5 |
 | `app/core/instruction_classifier.py` | deterministic metadata classification without an LLM | 3 |
@@ -39,9 +48,9 @@ operational state for the current process.
 | `app/core/context_builder.py` | provider request from immutable prompt, ordered instructions, classifications, previous draft, conversation history | 2–5 |
 | `app/core/state.py` | lifecycle enums and transition tables | 1–3 |
 | `app/core/event_types.py` | durable and live event names | 1–3 |
-| `app/database/repository.py` | all SQL: task/instruction/stop/replacement fences plus conversation and message transactions | 1–5 |
+| `app/database/repository.py` | all SQL: ownership filters, task/instruction/stop/replacement fences, conversation and message transactions | 1–5, 6.1 |
 | `app/database/connection.py` | single connection, cancellation-safe begin/rollback/commit | 1–5 |
-| `app/database/migrations.py` | transactional migration registry (task schema v1, conversation schema v2) | 1–5 |
+| `app/database/migrations.py` | transactional migration registry (v1 tasks, v2 conversations, v3 active-generation index, v4 ownership) | 1–5, 6.1 |
 | `app/services/ai_provider.py` | provider protocol, history/request/error types | 2–5 |
 | `app/services/mock_provider.py` | deterministic, barrier-controllable mock stream | 2 |
 | `app/services/openai_provider.py` | official SDK Responses-API streaming adapter, safe error mapping, cleanup | 5 |
@@ -497,14 +506,17 @@ keep SQLite writes bounded; the committed answer is always authoritative.
   pending replacement still requires a fresh instruction.
 - A failed or cancelled replacement is not retried automatically. Submit another
   instruction to resume from the retained draft/committed answer.
-- The OpenAI adapter is verified with a fake SDK client but no live request was
-  made in this environment because no API key was configured. Live verification
-  is pending and must be performed separately with a valid key/model.
+- The OpenAI adapter is verified with a fake SDK client. A live request with the
+  configured key/model reached OpenAI but returned `credit_balance_exhausted`
+  before any text streamed, so successful live streaming, multi-turn, stop, and
+  live-instruction verification remain pending until credits are available.
 - Conversation context is limited to the latest
-  `CONVERSATION_HISTORY_LIMIT` messages; older messages remain stored and visible
-  but are not sent to the provider.
-- History is stored per conversation, not per user. There is no auth,
-  multi-tenancy, or access control.
+  `CONVERSATION_HISTORY_LIMIT` messages and by `MAX_CONTEXT_CHARS`; older messages
+  remain stored and visible but are not sent to the provider.
+- History is stored under an `owner_id`. With authentication enabled, every
+  conversation/task read and mutation is ownership-filtered; pre-auth rows are
+  assigned to `owner_id='local'` and are not visible to token-authenticated
+  users. There is no RBAC, admin role, or per-user provider key.
 - SSE has no `Last-Event-ID` replay. Recovery is snapshot-based by design.
 - Token deltas can be missing after reconnect until the next checkpoint or
   completion.

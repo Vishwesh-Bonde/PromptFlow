@@ -5,7 +5,9 @@
 ### Backend and static checks
 
 ```powershell
+.\.venv\Scripts\python.exe -m ruff check .
 .\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pip_audit -r requirements.txt
 .\.venv\Scripts\python.exe -m compileall -q app tests e2e
 node --check app/static/app.js
 node --check app/static/js/api.js
@@ -24,8 +26,10 @@ npm run test:e2e
 
 node --check playwright.config.js
 node --check e2e/global-setup.js
+node --check e2e/auth-config.js
 node --check e2e/tests/helpers.js
 node --check e2e/tests/promptflow.spec.js
+node --check e2e/tests/auth.spec.js
 ```
 
 The pytest suite runs entirely offline against temporary SQLite databases. Async
@@ -42,7 +46,7 @@ part of the suite. It was attempted manually with the configured key and model,
 but the account returned `credit_balance_exhausted` before any text streamed; the
 app recorded the safe `openai_quota_error`.
 
-## Current coverage (160 pytest + 11 browser E2E)
+## Current coverage (184 pytest + 12 browser E2E)
 
 | Area | File | Tests | What is verified |
 |---|---|---|---|
@@ -64,7 +68,11 @@ app recorded the safe `openai_quota_error`.
 | Live instructions + stop | `tests/integration/test_live_instructions.py` | 20 | replacement context and fencing, debounce coalescing, cleanup barrier, cancellation timeout, late stop finalization, failed replacement recovery, manual/repeated stop, idempotent HTTP acceptance, `NEW_TASK`, instruction limits, SSE ordering, stale failure/status suppression, stop with committed answer, supervisor start/timeout/duplicate handoff races, delayed handoff vs stop, stop-after-replacement-timeout cleanup, restart persistence, stale commit rejection |
 | UI static serving | `tests/api/test_ui_static.py` | 2 | root HTML shell served, required UI elements present, CSS/JS static assets served |
 | UI integration (static/API) | `tests/api/test_ui_integration.py` | 3 | frontend ES modules served, conversation/task API contracts used by the UI, safe rendering/module wiring checks |
-| Browser E2E | `e2e/tests/promptflow.spec.js` | 11 | Playwright Chromium: conversation creation/sidebar, progressive streaming, multi-turn/reopen, live instruction replacement, stop/recovery, active/completed refresh, sidebar ordering/navigation, mock-provider failure/recovery, desktop/mobile layout |
+| Authentication | `tests/api/test_auth.py` | 7 | unauthenticated rejection, generic invalid-token response, HttpOnly session and CSRF enforcement, bearer access, cross-user 404s, login throttling, expiry/pruning |
+| HTTP security | `tests/api/test_http_security.py` | 6 | pre-parse body limit, security headers, trusted-host rejection, docs toggle, production auth/secure-cookie checks, minimum token length |
+| Admission limits | `tests/api/test_rate_limits.py` | 5 | per-user and process-wide active-generation caps, daily quota, conversation rate limiting, per-owner SSE cap |
+| Backup/restore | `tests/integration/test_backup.py` | 4 | online consistent backup, overwrite protection, restore snapshot, forced replacement, corrupt-file integrity rejection |
+| Browser E2E | `e2e/tests/promptflow.spec.js` + `e2e/tests/auth.spec.js` | 12 | Playwright Chromium: conversation creation/sidebar, progressive streaming, multi-turn/reopen, live instruction replacement, stop/recovery, active/completed refresh, sidebar ordering/navigation, mock-provider failure/recovery, browser login/session/logout, desktop/mobile layout |
 
 ## Automated browser E2E
 
@@ -72,21 +80,24 @@ The browser suite uses **Playwright Test** with the bundled Chromium browser. It
 drives the real frontend, API, SSE stream, coordinator, and SQLite persistence
 through a real browser. It never uses the OpenAI provider.
 
-`e2e/global-setup.js` starts two temporary Uvicorn servers and returns a teardown
-that stops them and removes their data:
+`e2e/global-setup.js` starts three temporary Uvicorn servers and returns a
+teardown that stops them and removes their data:
 
 - **Normal server** on port `8050` with a deliberately slow mock stream so token
   growth, stop, live replacement, and refresh-during-generation are observable.
 - **Failure server** on port `8051` with the mock provider configured to fail a
   conversation's first turn after two chunks, then stream later turns normally.
   This exercises the safe provider-error UI and a successful recovery turn.
+- **Auth server** on port `8052` with `AUTH_REQUIRED=true`, operator-issued
+  access tokens, and a non-secure cookie for local HTTP. This exercises browser
+  login, authenticated writes with CSRF, session refresh, and logout.
 
 `e2e/server.py` uses an isolated SQLite database under ignored `e2e/.tmp/` and
 constructs `Settings(_env_file=None, ai_provider="mock", ...)`. The launcher runs
 from that temporary data directory, so the module-level app import cannot read
 the project's `.env`, and a developer's provider or OpenAI credentials cannot
-affect the served app. The test teardown stops both processes and deletes the
-temporary database directory.
+affect the served app. The test teardown stops all processes and deletes the
+temporary database directories.
 
 Covered workflows:
 
@@ -100,6 +111,7 @@ Covered workflows:
 | Refresh restoration | Reload during streaming restores the live task; reload after completion restores history |
 | Sidebar/navigation | Three conversations are ordered newest-first and switching shows the correct history |
 | Provider failure | Mock failure shows a safe error toast and commits no assistant message; the next turn in the same conversation completes |
+| Browser authentication | Wrong token is rejected; valid token hides the login overlay; authenticated writes succeed; refresh keeps the session; logout restores the overlay |
 | Responsive layout | Desktop sidebar is visible; 390px drawer opens/closes; no horizontal overflow |
 
 Tests wait for observable API state, SSE-driven DOM changes, and DOM text growth.
@@ -108,7 +120,7 @@ They do not use fixed sleeps.
 Known limitations:
 
 - Chromium is the only configured browser project.
-- Tests run with one worker because they share the two mock servers.
+- Tests run with one worker because they share the three mock servers.
 - The failure error is intentionally transient (toast); failed turns do not
   persist an assistant error message.
 - Real OpenAI streaming remains unverified because the account has no credits.
