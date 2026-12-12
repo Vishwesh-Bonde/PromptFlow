@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from app.core.event_types import StreamEventType
+from app.core.errors import StreamLimitExceeded
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +43,7 @@ class TaskStreamEvent:
 class Subscription:
     task_id: str
     queue: asyncio.Queue[TaskStreamEvent]
+    owner_id: str = "local"
 
 
 def format_sse(event: TaskStreamEvent) -> str:
@@ -55,6 +57,7 @@ class EventBus:
             raise ValueError("queue_size must be positive")
         self._queue_size = queue_size
         self._subscribers: dict[str, set[Subscription]] = {}
+        self._owner_counts: dict[str, int] = {}
         self._sequence = 0
 
     @property
@@ -65,21 +68,41 @@ class EventBus:
     def subscriber_count(self, task_id: str) -> int:
         return len(self._subscribers.get(task_id, ()))
 
-    def subscribe(self, task_id: str) -> Subscription:
+    def subscriber_count_for_owner(self, owner_id: str) -> int:
+        return self._owner_counts.get(owner_id, 0)
+
+    def subscribe(
+        self,
+        task_id: str,
+        *,
+        owner_id: str = "local",
+        max_per_owner: int | None = None,
+    ) -> Subscription:
+        if (
+            max_per_owner is not None
+            and self._owner_counts.get(owner_id, 0) >= max_per_owner
+        ):
+            raise StreamLimitExceeded()
         subscription = Subscription(
             task_id=task_id,
             queue=asyncio.Queue(maxsize=self._queue_size),
+            owner_id=owner_id,
         )
         self._subscribers.setdefault(task_id, set()).add(subscription)
+        self._owner_counts[owner_id] = self._owner_counts.get(owner_id, 0) + 1
         return subscription
 
     def unsubscribe(self, subscription: Subscription) -> None:
         subscribers = self._subscribers.get(subscription.task_id)
-        if subscribers is None:
-            return
-        subscribers.discard(subscription)
-        if not subscribers:
-            self._subscribers.pop(subscription.task_id, None)
+        if subscribers is not None:
+            subscribers.discard(subscription)
+            if not subscribers:
+                self._subscribers.pop(subscription.task_id, None)
+        remaining = self._owner_counts.get(subscription.owner_id, 0) - 1
+        if remaining > 0:
+            self._owner_counts[subscription.owner_id] = remaining
+        else:
+            self._owner_counts.pop(subscription.owner_id, None)
 
     def publish(
         self,
@@ -128,3 +151,4 @@ class EventBus:
     def close(self) -> None:
         """Drop all subscribers. Used during application shutdown."""
         self._subscribers.clear()
+        self._owner_counts.clear()

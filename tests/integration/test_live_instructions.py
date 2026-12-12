@@ -14,7 +14,6 @@ from app.config import Settings
 from app.core.state import GenerationStatus, InstructionKind, TaskStatus
 from app.database.connection import Database
 from app.database.repository import Repository
-from app.schemas.task import HARD_MAX_TEXT_CHARS
 from app.services.ai_provider import ProviderError
 from tests.helpers import (
     ManualDebounce,

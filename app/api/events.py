@@ -21,13 +21,14 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from app.core.errors import TaskNotFoundError
+from app.core.errors import StreamLimitExceeded, TaskNotFoundError
 from app.core.event_bus import EventBus, Subscription, TaskStreamEvent, format_sse
 from app.core.event_types import StreamEventType
 from app.schemas.task import TaskStateResponse
+from app.security.auth import Principal, require_principal
 
 if TYPE_CHECKING:
     from app.core.task_manager import TaskManager
@@ -135,12 +136,16 @@ async def prepare_event_stream(
     task_manager: "TaskManager",
     event_bus: EventBus,
     task_id: str,
+    owner_id: str = "local",
+    max_per_owner: int | None = None,
 ) -> EventStream:
     """Subscribe first, then build the snapshot. Caller must handle 404."""
-    subscription = event_bus.subscribe(task_id)
+    subscription = event_bus.subscribe(
+        task_id, owner_id=owner_id, max_per_owner=max_per_owner
+    )
     snapshot_seq = event_bus.latest_seq
     try:
-        snapshot = await task_manager.get_snapshot(task_id)
+        snapshot = await task_manager.get_snapshot(task_id, owner_id=owner_id)
     except BaseException:
         event_bus.unsubscribe(subscription)
         raise
@@ -157,22 +162,29 @@ async def prepare_event_stream(
     response_class=StreamingResponse,
     summary="Stream task events with an initial authoritative snapshot",
 )
-async def task_events(task_id: str, request: Request) -> StreamingResponse:
+async def task_events(
+    task_id: str,
+    request: Request,
+    principal: Principal = Depends(require_principal),
+) -> StreamingResponse:
     task_manager: TaskManager = request.app.state.task_manager
     event_bus: EventBus = request.app.state.event_bus
+    settings = request.app.state.settings
     try:
         stream = await prepare_event_stream(
             task_manager=task_manager,
             event_bus=event_bus,
             task_id=task_id,
+            owner_id=principal.user_id,
+            max_per_owner=settings.max_sse_connections_per_user,
         )
     except TaskNotFoundError:
         raise HTTPException(status_code=404, detail="Task not found") from None
+    except StreamLimitExceeded as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from None
 
     return StreamingResponse(
-        stream.frames(
-            heartbeat_seconds=request.app.state.settings.sse_heartbeat_seconds
-        ),
+        stream.frames(heartbeat_seconds=settings.sse_heartbeat_seconds),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )

@@ -49,7 +49,8 @@ from app.database.records import (
 
 _TASK_COLUMNS = (
     "id, original_prompt, status, instruction_seq, generation_version, "
-    "committed_answer, stop_requested, created_at, updated_at, conversation_id"
+    "committed_answer, stop_requested, created_at, updated_at, conversation_id, "
+    "owner_id"
 )
 _INSTRUCTION_COLUMNS = (
     "id, task_id, sequence_no, content, kind, client_instruction_id, created_at"
@@ -88,6 +89,7 @@ class Repository:
         task_id: str | None = None,
         now: str | None = None,
         conversation_id: str | None = None,
+        owner_id: str = "local",
     ) -> TaskRecord:
         if not prompt.strip():
             raise ValueError("prompt must not be blank")
@@ -108,6 +110,7 @@ class Repository:
             created_at=timestamp,
             updated_at=timestamp,
             conversation_id=conversation_id,
+            owner_id=owner_id,
         )
 
         async with self._db.transaction() as conn:
@@ -128,6 +131,7 @@ class Repository:
         task_id: str | None = None,
         now: str | None = None,
         conversation_id: str | None = None,
+        owner_id: str = "local",
     ) -> tuple[TaskRecord, GenerationRecord]:
         """Create the task and its first generation in one transaction.
 
@@ -150,6 +154,7 @@ class Repository:
             created_at=timestamp,
             updated_at=timestamp,
             conversation_id=conversation_id,
+            owner_id=owner_id,
         )
         generation = GenerationRecord(
             task_id=new_id,
@@ -217,12 +222,18 @@ class Repository:
             )
         return task, generation
 
-    async def get_task(self, task_id: str) -> TaskRecord | None:
+    async def get_task(
+        self, task_id: str, *, owner_id: str | None = None
+    ) -> TaskRecord | None:
         async with self._db.read() as conn:
-            return await self._fetch_task(conn, task_id)
+            return await self._fetch_task(conn, task_id, owner_id=owner_id)
 
     async def get_task_state(
-        self, task_id: str, *, event_limit: int = 50
+        self,
+        task_id: str,
+        *,
+        event_limit: int = 50,
+        owner_id: str | None = None,
     ) -> TaskStateRecords | None:
         """Read task, instructions, current generation, and recent events under
         one lock so a concurrent commit cannot produce a mixed snapshot."""
@@ -230,7 +241,7 @@ class Repository:
             raise ValueError("event_limit must be positive")
 
         async with self._db.read() as conn:
-            task = await self._fetch_task(conn, task_id)
+            task = await self._fetch_task(conn, task_id, owner_id=owner_id)
             if task is None:
                 return None
             instructions = await self._fetch_instructions(conn, task_id)
@@ -1107,11 +1118,18 @@ class Repository:
         return task
 
     async def _fetch_task(
-        self, conn: aiosqlite.Connection, task_id: str
+        self,
+        conn: aiosqlite.Connection,
+        task_id: str,
+        *,
+        owner_id: str | None = None,
     ) -> TaskRecord | None:
-        cursor = await conn.execute(
-            f"SELECT {_TASK_COLUMNS} FROM tasks WHERE id = ?", (task_id,)
-        )
+        sql = f"SELECT {_TASK_COLUMNS} FROM tasks WHERE id = ?"
+        params: list[object] = [task_id]
+        if owner_id is not None:
+            sql += " AND owner_id = ?"
+            params.append(owner_id)
+        cursor = await conn.execute(sql, params)
         row = await cursor.fetchone()
         await cursor.close()
         return TaskRecord.from_row(row) if row else None
@@ -1183,6 +1201,7 @@ class Repository:
         title: str = "New chat",
         conversation_id: str | None = None,
         now: str | None = None,
+        owner_id: str = "local",
     ) -> ConversationRecord:
         new_id = conversation_id or str(uuid.uuid4())
         timestamp = now or utc_now_iso()
@@ -1191,39 +1210,55 @@ class Repository:
             title=title.strip() or "New chat",
             created_at=timestamp,
             updated_at=timestamp,
+            owner_id=owner_id,
         )
         async with self._db.transaction() as conn:
             await conn.execute(
-                "INSERT INTO conversations (id, title, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO conversations "
+                "(id, title, created_at, updated_at, owner_id) "
+                "VALUES (?, ?, ?, ?, ?)",
                 (
                     conversation.id,
                     conversation.title,
                     conversation.created_at,
                     conversation.updated_at,
+                    conversation.owner_id,
                 ),
             )
         return conversation
 
     async def get_conversation(
-        self, conversation_id: str
+        self, conversation_id: str, *, owner_id: str | None = None
     ) -> ConversationRecord | None:
         async with self._db.read() as conn:
-            cursor = await conn.execute(
-                "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?",
-                (conversation_id,),
+            sql = (
+                "SELECT id, title, created_at, updated_at, owner_id "
+                "FROM conversations WHERE id = ?"
             )
+            params: list[object] = [conversation_id]
+            if owner_id is not None:
+                sql += " AND owner_id = ?"
+                params.append(owner_id)
+            cursor = await conn.execute(sql, params)
             row = await cursor.fetchone()
             await cursor.close()
         return ConversationRecord.from_row(row) if row else None
 
-    async def list_conversations(self, *, limit: int = 100) -> tuple[ConversationRecord, ...]:
+    async def list_conversations(
+        self, *, limit: int = 100, owner_id: str | None = None
+    ) -> tuple[ConversationRecord, ...]:
         async with self._db.read() as conn:
-            cursor = await conn.execute(
-                "SELECT id, title, created_at, updated_at FROM conversations "
-                "ORDER BY updated_at DESC, created_at DESC LIMIT ?",
-                (limit,),
+            sql = (
+                "SELECT id, title, created_at, updated_at, owner_id "
+                "FROM conversations"
             )
+            params: list[object] = []
+            if owner_id is not None:
+                sql += " WHERE owner_id = ?"
+                params.append(owner_id)
+            sql += " ORDER BY updated_at DESC, created_at DESC LIMIT ?"
+            params.append(limit)
+            cursor = await conn.execute(sql, params)
             rows = await cursor.fetchall()
             await cursor.close()
         return tuple(ConversationRecord.from_row(row) for row in rows)
@@ -1394,12 +1429,27 @@ class Repository:
             await cursor.close()
         return TaskRecord.from_row(row) if row else None
 
+    async def count_active_tasks(self, *, owner_id: str | None = None) -> int:
+        sql = (
+            "SELECT COUNT(*) FROM tasks WHERE status IN "
+            "('GENERATING', 'UPDATE_PENDING', 'REVISING', 'CANCELLING')"
+        )
+        params: list[object] = []
+        if owner_id is not None:
+            sql += " AND owner_id = ?"
+            params.append(owner_id)
+        async with self._db.read() as conn:
+            cursor = await conn.execute(sql, params)
+            row = await cursor.fetchone()
+            await cursor.close()
+        return int(row[0]) if row else 0
+
     async def _insert_task_row(
         self, conn: aiosqlite.Connection, task: TaskRecord
     ) -> None:
         await conn.execute(
             f"INSERT INTO tasks ({_TASK_COLUMNS}) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 task.id,
                 task.original_prompt,
@@ -1411,6 +1461,7 @@ class Repository:
                 task.created_at,
                 task.updated_at,
                 task.conversation_id,
+                task.owner_id,
             ),
         )
 

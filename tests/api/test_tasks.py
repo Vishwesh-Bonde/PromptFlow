@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from app.api.events import task_events
 from app.config import Settings
 from app.schemas.task import HARD_MAX_TEXT_CHARS
+from app.security.auth import Principal
 from app.services.ai_provider import GenerationRequest
 from app.services.mock_provider import MockAIProvider, build_mock_answer
 from tests.helpers import next_sse, running_app
@@ -150,7 +151,11 @@ async def test_event_endpoint_builds_sse_response(settings: Settings) -> None:
             def __init__(self, application: FastAPI) -> None:
                 self.app = application
 
-        response = await task_events(task_id, RequestStub(app))
+        response = await task_events(
+            task_id,
+            RequestStub(app),
+            Principal(user_id="local", auth_method="disabled"),
+        )
         assert response.media_type == "text/event-stream"
         assert response.headers["cache-control"] == "no-cache, no-transform"
         assert response.headers["x-accel-buffering"] == "no"

@@ -40,6 +40,13 @@ class ActiveGenerationExistsError(PromptFlowError):
         )
 
 
+class StreamLimitExceeded(PromptFlowError):
+    """Raised when an owner has too many concurrent SSE subscriptions."""
+
+    def __init__(self) -> None:
+        super().__init__("Too many concurrent event streams for this user.")
+
+
 class InstructionLimitError(PromptFlowError):
     """Raised when a task has reached its bounded instruction allowance."""
 

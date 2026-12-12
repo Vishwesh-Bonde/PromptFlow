@@ -7,7 +7,7 @@ remain the source of truth for live generation state.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.errors import ActiveGenerationExistsError, TaskNotFoundError
 from app.core.task_manager import TaskManager
@@ -22,6 +22,8 @@ from app.schemas.task import (
     TaskCreateRequest,
     enforce_max_chars,
 )
+from app.security.auth import Principal, require_principal
+from app.security.limits import enforce_generation_admission, enforce_rate_limit
 
 router = APIRouter(prefix="/api", tags=["conversations"])
 
@@ -63,11 +65,21 @@ def _derive_title(prompt: str) -> str:
     summary="Create a conversation",
 )
 async def create_conversation(
-    payload: ConversationCreateRequest, request: Request
+    payload: ConversationCreateRequest,
+    request: Request,
+    principal: Principal = Depends(require_principal),
 ) -> ConversationSummaryResponse:
     repository: Repository = request.app.state.repository
+    await enforce_rate_limit(
+        request,
+        bucket="conversation-create",
+        subject=principal.user_id,
+        limit=request.app.state.settings.rate_limit_conversation_requests,
+    )
     title = payload.title.strip() if payload.title and payload.title.strip() else "New chat"
-    conversation = await repository.create_conversation(title=title)
+    conversation = await repository.create_conversation(
+        title=title, owner_id=principal.user_id
+    )
     return _summary(conversation)
 
 
@@ -76,9 +88,12 @@ async def create_conversation(
     response_model=list[ConversationSummaryResponse],
     summary="List recent conversations",
 )
-async def list_conversations(request: Request) -> list[ConversationSummaryResponse]:
+async def list_conversations(
+    request: Request,
+    principal: Principal = Depends(require_principal),
+) -> list[ConversationSummaryResponse]:
     repository: Repository = request.app.state.repository
-    conversations = await repository.list_conversations()
+    conversations = await repository.list_conversations(owner_id=principal.user_id)
     return [_summary(conversation) for conversation in conversations]
 
 
@@ -88,12 +103,16 @@ async def list_conversations(request: Request) -> list[ConversationSummaryRespon
     summary="Get a conversation with stored messages and active task state",
 )
 async def get_conversation(
-    conversation_id: str, request: Request
+    conversation_id: str,
+    request: Request,
+    principal: Principal = Depends(require_principal),
 ) -> ConversationDetailResponse:
     repository: Repository = request.app.state.repository
     task_manager: TaskManager = request.app.state.task_manager
 
-    conversation = await repository.get_conversation(conversation_id)
+    conversation = await repository.get_conversation(
+        conversation_id, owner_id=principal.user_id
+    )
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
@@ -105,7 +124,9 @@ async def get_conversation(
     if latest is not None and latest.status.value in _ACTIVE_STATUSES:
         active_task_id = latest.id
         try:
-            active_task = await task_manager.get_snapshot(latest.id)
+            active_task = await task_manager.get_snapshot(
+                latest.id, owner_id=principal.user_id
+            )
         except TaskNotFoundError:
             active_task = None
 
@@ -124,13 +145,18 @@ async def get_conversation(
     summary="Send a user message and start a new generation task",
 )
 async def create_message(
-    conversation_id: str, payload: TaskCreateRequest, request: Request
+    conversation_id: str,
+    payload: TaskCreateRequest,
+    request: Request,
+    principal: Principal = Depends(require_principal),
 ) -> ConversationMessageCreateResponse:
     repository: Repository = request.app.state.repository
     task_manager: TaskManager = request.app.state.task_manager
     settings = request.app.state.settings
 
-    conversation = await repository.get_conversation(conversation_id)
+    conversation = await repository.get_conversation(
+        conversation_id, owner_id=principal.user_id
+    )
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
@@ -146,9 +172,12 @@ async def create_message(
             detail="This conversation already has an active generation.",
         )
 
+    await enforce_generation_admission(request, repository, principal)
     try:
         created = await task_manager.create_task(
-            payload.prompt, conversation_id=conversation_id
+            payload.prompt,
+            conversation_id=conversation_id,
+            owner_id=principal.user_id,
         )
     except ActiveGenerationExistsError:
         raise HTTPException(

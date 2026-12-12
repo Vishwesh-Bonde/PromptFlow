@@ -80,6 +80,9 @@ class GenerationCoordinator:
         self._debounce_wait = debounce_wait or asyncio.sleep
         self._runtimes: dict[str, TaskRuntime] = {}
         self._closing = False
+        self._provider_slots = asyncio.Semaphore(
+            settings.max_concurrent_generations
+        )
 
     # ------------------------------------------------------------------
     # Public scheduling API
@@ -935,47 +938,62 @@ class GenerationCoordinator:
                 previous_generation=state.previous_generation,
                 conversation_history=conversation_history,
             )
+            context_chars = (
+                len(request.prompt)
+                + sum(len(item) for item in request.instructions)
+                + sum(len(item.content) for item in request.history)
+                + len(request.previous_draft or "")
+            )
+            if context_chars > self._settings.max_context_chars:
+                raise ProviderError(
+                    "context_too_large",
+                    "The conversation context is too large for the provider.",
+                )
 
-            async with asyncio.timeout(self._settings.provider_timeout_seconds):
-                async with aclosing(self._provider.stream(request)) as stream:
-                    async for chunk in stream:
-                        if not chunk:
-                            continue
-                        self._ensure_current(runtime, version)
+            async with self._provider_slots:
+                logger.info(
+                    "generation_started task=%s version=%s", task_id, version
+                )
+                async with asyncio.timeout(self._settings.provider_timeout_seconds):
+                    async with aclosing(self._provider.stream(request)) as stream:
+                        async for chunk in stream:
+                            if not chunk:
+                                continue
+                            self._ensure_current(runtime, version)
 
-                        buffer.append(chunk)
-                        offset = chars_received
-                        chars_received += len(chunk)
-                        self._publish(
-                            task_id,
-                            StreamEventType.TOKEN_DELTA,
-                            version,
-                            {
-                                "text": chunk,
-                                "offset": offset,
-                                "chars": len(chunk),
-                            },
-                        )
-
-                        now = monotonic()
-                        elapsed_ms = (now - last_checkpoint) * 1_000
-                        if elapsed_ms >= self._settings.checkpoint_interval_ms:
-                            draft = "".join(buffer)
-                            saved = await self._repository.save_generation_draft(
-                                task_id, version, draft
-                            )
-                            if not saved:
-                                raise StaleGenerationError(task_id, version)
+                            buffer.append(chunk)
+                            offset = chars_received
+                            chars_received += len(chunk)
                             self._publish(
                                 task_id,
-                                StreamEventType.CHECKPOINT,
+                                StreamEventType.TOKEN_DELTA,
                                 version,
                                 {
-                                    "draft_chars": len(draft),
-                                    "checkpointed_at": now,
+                                    "text": chunk,
+                                    "offset": offset,
+                                    "chars": len(chunk),
                                 },
                             )
-                            last_checkpoint = now
+
+                            now = monotonic()
+                            elapsed_ms = (now - last_checkpoint) * 1_000
+                            if elapsed_ms >= self._settings.checkpoint_interval_ms:
+                                draft = "".join(buffer)
+                                saved = await self._repository.save_generation_draft(
+                                    task_id, version, draft
+                                )
+                                if not saved:
+                                    raise StaleGenerationError(task_id, version)
+                                self._publish(
+                                    task_id,
+                                    StreamEventType.CHECKPOINT,
+                                    version,
+                                    {
+                                        "draft_chars": len(draft),
+                                        "checkpointed_at": now,
+                                    },
+                                )
+                                last_checkpoint = now
 
             answer = "".join(buffer)
             if not answer.strip():
@@ -991,6 +1009,12 @@ class GenerationCoordinator:
             if not committed:
                 raise StaleGenerationError(task_id, version)
 
+            logger.info(
+                "generation_completed task=%s version=%s answer_chars=%s",
+                task_id,
+                version,
+                len(answer),
+            )
             self._publish(
                 task_id,
                 StreamEventType.GENERATION_COMPLETED,
@@ -1086,6 +1110,13 @@ class GenerationCoordinator:
             logger.exception("Could not persist failure for task %s", task_id)
             return
         if updated:
+            logger.warning(
+                "generation_failed task=%s version=%s code=%s draft_chars=%s",
+                task_id,
+                version,
+                error_code,
+                len(draft),
+            )
             self._publish(
                 task_id,
                 StreamEventType.GENERATION_FAILED,
@@ -1156,6 +1187,13 @@ class GenerationCoordinator:
             )
             return
         if updated:
+            logger.info(
+                "generation_cancelled task=%s version=%s code=%s draft_chars=%s",
+                runtime.task_id,
+                version,
+                error_code,
+                len(draft),
+            )
             self._publish(
                 runtime.task_id,
                 StreamEventType.GENERATION_CANCELLED,

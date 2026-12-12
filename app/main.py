@@ -13,11 +13,14 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app import __version__
+from app.api.auth import router as auth_router
 from app.api.conversations import router as conversations_router
 from app.api.events import router as events_router
 from app.api.health import router as health_router
@@ -28,12 +31,23 @@ from app.core.generation_coordinator import DebounceWait, GenerationCoordinator
 from app.core.task_manager import TaskManager
 from app.database.connection import Database
 from app.database.repository import Repository
+from app.middleware import (
+    BodySizeLimitMiddleware,
+    RequestContextMiddleware,
+)
+from app.security.auth import SessionStore
+from app.security.rate_limit import RateLimiter
 from app.services.ai_provider import AIProvider
 from app.services.factory import create_provider
 
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
+    "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+)
 
 
 def create_app(
@@ -114,12 +128,61 @@ def create_app(
         description="Think while AI thinks.",
         version=__version__,
         lifespan=lifespan,
+        docs_url="/docs" if app_settings.enable_docs else None,
+        redoc_url="/redoc" if app_settings.enable_docs else None,
+        openapi_url="/openapi.json" if app_settings.enable_docs else None,
     )
     app.state.settings = app_settings
+    app.state.sessions = SessionStore()
+    app.state.rate_limiter = RateLimiter()
+
+    if app_settings.trusted_hosts:
+        app.add_middleware(
+            TrustedHostMiddleware, allowed_hosts=app_settings.trusted_hosts
+        )
+    if app_settings.cors_allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=app_settings.cors_allowed_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "X-CSRF-Token",
+                "X-Request-ID",
+            ],
+        )
+    app.add_middleware(
+        BodySizeLimitMiddleware, max_bytes=app_settings.max_request_body_bytes
+    )
+    app.add_middleware(
+        RequestContextMiddleware,
+        https_only=app_settings.https_only,
+        csp=_SECURITY_POLICY,
+    )
+
     app.include_router(health_router)
+    app.include_router(auth_router)
     app.include_router(tasks_router)
     app.include_router(conversations_router)
     app.include_router(events_router)
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception(
+        request: Request, exc: Exception
+    ) -> JSONResponse:
+        request_id = getattr(request.state, "request_id", None)
+        logger.exception(
+            "Unhandled application error request_id=%s", request_id
+        )
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": "Internal server error.",
+                "request_id": request_id,
+            },
+        )
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 

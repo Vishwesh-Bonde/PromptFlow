@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.errors import (
     InstructionLimitError,
@@ -20,6 +20,8 @@ from app.schemas.task import (
     TaskStopResponse,
     enforce_max_chars,
 )
+from app.security.auth import Principal, require_principal
+from app.security.limits import enforce_generation_admission, enforce_rate_limit
 
 router = APIRouter(prefix="/api", tags=["tasks"])
 
@@ -31,7 +33,9 @@ router = APIRouter(prefix="/api", tags=["tasks"])
     summary="Create a task and start its first generation",
 )
 async def create_task(
-    payload: TaskCreateRequest, request: Request
+    payload: TaskCreateRequest,
+    request: Request,
+    principal: Principal = Depends(require_principal),
 ) -> TaskCreatedResponse:
     settings = request.app.state.settings
     try:
@@ -40,7 +44,9 @@ async def create_task(
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
     manager: TaskManager = request.app.state.task_manager
-    return await manager.create_task(payload.prompt)
+    repository = request.app.state.repository
+    await enforce_generation_admission(request, repository, principal)
+    return await manager.create_task(payload.prompt, owner_id=principal.user_id)
 
 
 @router.get(
@@ -48,10 +54,14 @@ async def create_task(
     response_model=TaskStateResponse,
     summary="Read the authoritative task snapshot",
 )
-async def get_task(task_id: str, request: Request) -> TaskStateResponse:
+async def get_task(
+    task_id: str,
+    request: Request,
+    principal: Principal = Depends(require_principal),
+) -> TaskStateResponse:
     manager: TaskManager = request.app.state.task_manager
     try:
-        return await manager.get_snapshot(task_id)
+        return await manager.get_snapshot(task_id, owner_id=principal.user_id)
     except TaskNotFoundError:
         raise HTTPException(status_code=404, detail="Task not found") from None
 
@@ -66,6 +76,7 @@ async def add_instruction(
     task_id: str,
     payload: InstructionCreateRequest,
     request: Request,
+    principal: Principal = Depends(require_principal),
 ) -> InstructionAcceptedResponse:
     settings = request.app.state.settings
     try:
@@ -77,12 +88,19 @@ async def add_instruction(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
+    await enforce_rate_limit(
+        request,
+        bucket="instruction-request",
+        subject=principal.user_id,
+        limit=settings.rate_limit_instruction_requests,
+    )
     manager: TaskManager = request.app.state.task_manager
     try:
         return await manager.add_instruction(
             task_id,
             payload.content,
             client_instruction_id=payload.client_instruction_id,
+            owner_id=principal.user_id,
         )
     except TaskNotFoundError:
         raise HTTPException(status_code=404, detail="Task not found") from None
@@ -98,10 +116,20 @@ async def add_instruction(
     status_code=202,
     summary="Stop generation and preserve the latest useful draft",
 )
-async def stop_task(task_id: str, request: Request) -> TaskStopResponse:
+async def stop_task(
+    task_id: str,
+    request: Request,
+    principal: Principal = Depends(require_principal),
+) -> TaskStopResponse:
+    await enforce_rate_limit(
+        request,
+        bucket="stop-request",
+        subject=principal.user_id,
+        limit=request.app.state.settings.rate_limit_instruction_requests,
+    )
     manager: TaskManager = request.app.state.task_manager
     try:
-        return await manager.stop_task(task_id)
+        return await manager.stop_task(task_id, owner_id=principal.user_id)
     except TaskNotFoundError:
         raise HTTPException(status_code=404, detail="Task not found") from None
     except TaskNotActiveError as exc:

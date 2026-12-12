@@ -46,3 +46,27 @@ async def health(request: Request) -> HealthResponse:
             else "Mock provider"
         ),
     )
+
+
+@router.get(
+    "/health/live",
+    summary="Liveness probe (process is accepting requests)",
+    include_in_schema=False,
+)
+async def liveness() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@router.get(
+    "/health/ready",
+    summary="Readiness probe (database is reachable)",
+    include_in_schema=False,
+)
+async def readiness(request: Request) -> dict[str, str]:
+    database: Database = request.app.state.db
+    try:
+        await database.ping()
+    except Exception:
+        logger.exception("Readiness check failed: database is not available")
+        raise HTTPException(status_code=503, detail="Database unavailable") from None
+    return {"status": "ready"}

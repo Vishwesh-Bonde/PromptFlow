@@ -43,6 +43,14 @@ class TaskManager:
         self._max_instructions_per_task = max_instructions_per_task
         self._task_locks: dict[str, asyncio.Lock] = {}
 
+    async def _require_owned_task(
+        self, task_id: str, owner_id: str | None
+    ) -> None:
+        if owner_id is None:
+            return
+        if await self._repository.get_task(task_id, owner_id=owner_id) is None:
+            raise TaskNotFoundError(task_id)
+
     def _task_lock(self, task_id: str) -> asyncio.Lock:
         lock = self._task_locks.get(task_id)
         if lock is None:
@@ -51,10 +59,14 @@ class TaskManager:
         return lock
 
     async def create_task(
-        self, prompt: str, *, conversation_id: str | None = None
+        self,
+        prompt: str,
+        *,
+        conversation_id: str | None = None,
+        owner_id: str = "local",
     ) -> TaskCreatedResponse:
         task, generation = await self._repository.create_task_with_generation(
-            prompt, conversation_id=conversation_id
+            prompt, conversation_id=conversation_id, owner_id=owner_id
         )
         try:
             await self._coordinator.schedule_initial(task.id, generation.version)
@@ -86,6 +98,7 @@ class TaskManager:
         content: str,
         *,
         client_instruction_id: str | None = None,
+        owner_id: str | None = None,
     ) -> InstructionAcceptedResponse:
         # Serialize the durable commit and its coordinator handoff per task.
         # Otherwise a stop could commit between them and the late coordination
@@ -95,6 +108,7 @@ class TaskManager:
                 task_id,
                 content,
                 client_instruction_id=client_instruction_id,
+                owner_id=owner_id,
             )
 
     async def _accept_instruction(
@@ -103,7 +117,9 @@ class TaskManager:
         content: str,
         *,
         client_instruction_id: str | None = None,
+        owner_id: str | None = None,
     ) -> InstructionAcceptedResponse:
+        await self._require_owned_task(task_id, owner_id)
         kind = classify_instruction(content)
         result = await self._repository.add_instruction(
             task_id,
@@ -144,11 +160,16 @@ class TaskManager:
             ),
         )
 
-    async def stop_task(self, task_id: str) -> TaskStopResponse:
+    async def stop_task(
+        self, task_id: str, *, owner_id: str | None = None
+    ) -> TaskStopResponse:
         async with self._task_lock(task_id):
-            return await self._request_stop(task_id)
+            return await self._request_stop(task_id, owner_id=owner_id)
 
-    async def _request_stop(self, task_id: str) -> TaskStopResponse:
+    async def _request_stop(
+        self, task_id: str, *, owner_id: str | None = None
+    ) -> TaskStopResponse:
+        await self._require_owned_task(task_id, owner_id)
         result = await self._repository.request_stop(task_id)
         if result.task.status is not TaskStatus.STOPPED:
             await self._coordinator.accept_stop(
@@ -164,8 +185,12 @@ class TaskManager:
             changed=result.changed,
         )
 
-    async def get_snapshot(self, task_id: str) -> TaskStateResponse:
-        records = await self._repository.get_task_state(task_id)
+    async def get_snapshot(
+        self, task_id: str, *, owner_id: str | None = None
+    ) -> TaskStateResponse:
+        records = await self._repository.get_task_state(
+            task_id, owner_id=owner_id
+        )
         if records is None:
             raise TaskNotFoundError(task_id)
 

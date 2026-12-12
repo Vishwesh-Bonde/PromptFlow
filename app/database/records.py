@@ -25,12 +25,14 @@ class TaskRecord:
     created_at: str
     updated_at: str
     conversation_id: str | None = None
+    owner_id: str = "local"
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "TaskRecord":
-        # sqlite3.Row supports keys(); tolerate old rows without conversation_id.
+        # sqlite3.Row supports keys(); tolerate old rows without newer columns.
         keys = set(row.keys()) if hasattr(row, "keys") else set()
         conversation_id = row["conversation_id"] if "conversation_id" in keys else None
+        owner_id = row["owner_id"] if "owner_id" in keys else "local"
         return cls(
             id=str(row["id"]),
             original_prompt=str(row["original_prompt"]),
@@ -46,6 +48,7 @@ class TaskRecord:
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
             conversation_id=str(conversation_id) if conversation_id is not None else None,
+            owner_id=str(owner_id),
         )
 
 
@@ -178,14 +181,18 @@ class ConversationRecord:
     title: str
     created_at: str
     updated_at: str
+    owner_id: str = "local"
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "ConversationRecord":
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
+        owner_id = row["owner_id"] if "owner_id" in keys else "local"
         return cls(
             id=str(row["id"]),
             title=str(row["title"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
+            owner_id=str(owner_id),
         )
 
 
