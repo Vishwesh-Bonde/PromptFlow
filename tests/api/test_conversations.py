@@ -244,3 +244,48 @@ async def test_unknown_conversation_message_is_404(tmp_path) -> None:
                 "/api/conversations/nope/messages", json={"prompt": "hello"}
             )
             assert response.status_code == 404
+
+
+async def test_concurrent_messages_create_at_most_one_active_generation(
+    tmp_path,
+) -> None:
+    provider = ScriptedProvider(
+        calls=[ScriptedCall(chunks=("only winner",), block_before_start=True)]
+    )
+    async with running_app(_settings(tmp_path), provider=provider) as app:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as client:
+            conversation = (await client.post("/api/conversations", json={})).json()
+            endpoint = f"/api/conversations/{conversation['id']}/messages"
+
+            responses = await asyncio.gather(
+                *[
+                    client.post(endpoint, json={"prompt": f"prompt {index}"})
+                    for index in range(5)
+                ]
+            )
+            statuses = sorted(response.status_code for response in responses)
+            assert statuses == [202, 409, 409, 409, 409]
+
+            active = await app.state.repository.get_active_task_for_conversation(
+                conversation["id"]
+            )
+            assert active is not None
+            await asyncio.wait_for(provider.first_started.wait(), timeout=2)
+            assert len(provider.requests) == 1
+
+            provider.release[0].set()
+            await _wait_for_status(
+                app.state.repository,
+                active.id,
+                {"COMPLETED"},
+            )
+            assert (
+                await app.state.repository.get_active_task_for_conversation(
+                    conversation["id"]
+                )
+                is None
+            )
+

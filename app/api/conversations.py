@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
 
-from app.core.errors import TaskNotFoundError
+from app.core.errors import ActiveGenerationExistsError, TaskNotFoundError
 from app.core.task_manager import TaskManager
 from app.database.records import ConversationMessageRecord
 from app.database.repository import Repository
@@ -146,9 +146,15 @@ async def create_message(
             detail="This conversation already has an active generation.",
         )
 
-    created = await task_manager.create_task(
-        payload.prompt, conversation_id=conversation_id
-    )
+    try:
+        created = await task_manager.create_task(
+            payload.prompt, conversation_id=conversation_id
+        )
+    except ActiveGenerationExistsError:
+        raise HTTPException(
+            status_code=409,
+            detail="This conversation already has an active generation.",
+        ) from None
     if conversation.title == "New chat":
         await repository.update_conversation_title(
             conversation_id, _derive_title(payload.prompt)

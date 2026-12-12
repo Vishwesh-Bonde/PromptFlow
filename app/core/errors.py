@@ -30,6 +30,16 @@ class TaskNotActiveError(PromptFlowError):
         super().__init__(f"Task {task_id} is already {status} and cannot be stopped")
 
 
+class ActiveGenerationExistsError(PromptFlowError):
+    """Raised when a conversation already has an active generation."""
+
+    def __init__(self, conversation_id: str) -> None:
+        self.conversation_id = conversation_id
+        super().__init__(
+            "This conversation already has an active generation."
+        )
+
+
 class InstructionLimitError(PromptFlowError):
     """Raised when a task has reached its bounded instruction allowance."""
 

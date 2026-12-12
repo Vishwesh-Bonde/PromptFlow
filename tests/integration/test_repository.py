@@ -456,3 +456,26 @@ async def test_state_reconstructs_from_sqlite_after_reconnect(
         assert generation.status is GenerationStatus.GENERATING
     finally:
         await reopened.close()
+
+
+async def test_database_rejects_two_active_tasks_for_one_conversation(
+    repository: Repository,
+) -> None:
+    conversation = await repository.create_conversation()
+
+    async def create(prompt: str):
+        try:
+            return await repository.create_task_with_generation(
+                prompt, conversation_id=conversation.id
+            )
+        except Exception as exc:  # one paste-safe result for the assertion
+            return exc
+
+    results = await asyncio.gather(create("first"), create("second"))
+
+    successes = [item for item in results if not isinstance(item, Exception)]
+    failures = [item for item in results if isinstance(item, Exception)]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    assert failures[0].__class__.__name__ == "ActiveGenerationExistsError"
+

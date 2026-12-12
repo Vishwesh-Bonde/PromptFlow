@@ -58,9 +58,15 @@ def _schema_v2_statements() -> tuple[str, ...]:
     return _load_statements("schema_v2.sql")
 
 
+@lru_cache(maxsize=1)
+def _schema_v3_statements() -> tuple[str, ...]:
+    return _load_statements("schema_v3.sql")
+
+
 SCHEMA_MIGRATIONS: tuple[Migration, ...] = (
     Migration(version=1, statements=_schema_statements()),
     Migration(version=2, statements=_schema_v2_statements()),
+    Migration(version=3, statements=_schema_v3_statements()),
 )
 LATEST_SCHEMA_VERSION = SCHEMA_MIGRATIONS[-1].version
 

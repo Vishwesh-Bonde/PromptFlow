@@ -9,6 +9,7 @@ here rather than trusted to callers.
 from __future__ import annotations
 
 import json
+import sqlite3
 import uuid
 from dataclasses import replace
 from typing import Any
@@ -17,6 +18,7 @@ import aiosqlite
 
 from app.core.clock import utc_now_iso
 from app.core.errors import (
+    ActiveGenerationExistsError,
     InstructionLimitError,
     StaleGenerationError,
     TaskNotActiveError,
@@ -163,8 +165,13 @@ class Repository:
         )
 
         async with self._db.transaction() as conn:
-            await self._insert_task_row(conn, task)
-            await self._insert_generation_row(conn, generation)
+            try:
+                await self._insert_task_row(conn, task)
+                await self._insert_generation_row(conn, generation)
+            except sqlite3.IntegrityError as exc:
+                if "tasks.conversation_id" in str(exc):
+                    raise ActiveGenerationExistsError(conversation_id or "") from exc
+                raise
             if conversation_id is not None:
                 # Insert the user turn before generation can commit so message
                 # ordering stays correct even with a very fast provider.
