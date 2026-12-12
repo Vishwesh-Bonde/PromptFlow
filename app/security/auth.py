@@ -55,6 +55,7 @@ class SessionStore:
         self._sessions: dict[str, SessionRecord] = {}
 
     def create(self, user_id: str, ttl_seconds: int) -> tuple[str, SessionRecord]:
+        self.prune_expired()
         token = secrets.token_urlsafe(48)
         record = SessionRecord(
             user_id=user_id,

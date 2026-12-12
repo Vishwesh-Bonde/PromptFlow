@@ -24,7 +24,7 @@ starts a replacement generation.
 | 5 | OpenAI Responses provider and multi-turn conversations | Complete |
 | 6 | Hardening, auth, limits, backups, CI, and deployment docs | Complete (6.1) |
 
-**184 automated offline pytest tests passing**, plus **12 Playwright Chromium
+**185 automated offline pytest tests passing**, plus **12 Playwright Chromium
 browser E2E tests** against the mock provider.
 
 The deterministic mock provider remains the default. No test needs an API key,

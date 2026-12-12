@@ -10,6 +10,7 @@ import pytest
 
 from app.config import Settings
 from app.core.errors import StreamLimitExceeded
+from app.security.rate_limit import RateLimitExceeded, RateLimiter
 from app.services.mock_provider import MockAIProvider
 from tests.helpers import running_app
 
@@ -122,3 +123,14 @@ async def test_sse_connection_limit_per_owner(tmp_path: Path) -> None:
         bus.unsubscribe(first)
         second = bus.subscribe("task-1", owner_id="alice", max_per_owner=1)
         bus.unsubscribe(second)
+
+
+async def test_rate_limiter_bounds_its_key_table() -> None:
+    limiter = RateLimiter(max_keys=2)
+    await limiter.check("client-a", limit=10, window_seconds=60)
+    await limiter.check("client-b", limit=10, window_seconds=60)
+    with pytest.raises(RateLimitExceeded):
+        await limiter.check("client-c", limit=10, window_seconds=60)
+    assert limiter.tracked_keys == 2
+    # Existing keys keep working; only new keys fail while the table is full.
+    await limiter.check("client-a", limit=10, window_seconds=60)

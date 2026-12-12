@@ -25,14 +25,30 @@ class RateLimitExceeded(Exception):
 class RateLimiter:
     """Fixed-window limiter keyed by an opaque caller-provided string."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_keys: int = 50_000) -> None:
         self._events: dict[str, deque[float]] = {}
         self._lock = asyncio.Lock()
+        self._max_keys = max_keys
 
     async def check(self, key: str, *, limit: int, window_seconds: float) -> None:
         now = time.monotonic()
         cutoff = now - window_seconds
         async with self._lock:
+            if key not in self._events and len(self._events) >= self._max_keys:
+                # Bound memory from many client addresses. A bucket is safe to
+                # evict only when its newest event is older than every supported
+                # window (the daily quota uses 86,400 seconds). If no bucket is
+                # stale, fail closed for new keys instead of growing forever.
+                stale_cutoff = now - 86_400
+                stale = [
+                    candidate
+                    for candidate, events in self._events.items()
+                    if not events or events[-1] <= stale_cutoff
+                ]
+                for candidate in stale:
+                    self._events.pop(candidate, None)
+                if len(self._events) >= self._max_keys:
+                    raise RateLimitExceeded(retry_after_seconds=60)
             bucket = self._events.setdefault(key, deque())
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()

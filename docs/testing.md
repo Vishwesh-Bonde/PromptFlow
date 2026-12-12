@@ -46,7 +46,7 @@ part of the suite. It was attempted manually with the configured key and model,
 but the account returned `credit_balance_exhausted` before any text streamed; the
 app recorded the safe `openai_quota_error`.
 
-## Current coverage (184 pytest + 12 browser E2E)
+## Current coverage (185 pytest + 12 browser E2E)
 
 | Area | File | Tests | What is verified |
 |---|---|---|---|
@@ -70,7 +70,7 @@ app recorded the safe `openai_quota_error`.
 | UI integration (static/API) | `tests/api/test_ui_integration.py` | 3 | frontend ES modules served, conversation/task API contracts used by the UI, safe rendering/module wiring checks |
 | Authentication | `tests/api/test_auth.py` | 7 | unauthenticated rejection, generic invalid-token response, HttpOnly session and CSRF enforcement, bearer access, cross-user 404s, login throttling, expiry/pruning |
 | HTTP security | `tests/api/test_http_security.py` | 6 | pre-parse body limit, security headers, trusted-host rejection, docs toggle, production auth/secure-cookie checks, minimum token length |
-| Admission limits | `tests/api/test_rate_limits.py` | 5 | per-user and process-wide active-generation caps, daily quota, conversation rate limiting, per-owner SSE cap |
+| Admission limits | `tests/api/test_rate_limits.py` | 6 | per-user and process-wide active-generation caps, daily quota, conversation rate limiting, per-owner SSE cap, bounded limiter key table |
 | Backup/restore | `tests/integration/test_backup.py` | 4 | online consistent backup, overwrite protection, restore snapshot, forced replacement, corrupt-file integrity rejection |
 | Browser E2E | `e2e/tests/promptflow.spec.js` + `e2e/tests/auth.spec.js` | 12 | Playwright Chromium: conversation creation/sidebar, progressive streaming, multi-turn/reopen, live instruction replacement, stop/recovery, active/completed refresh, sidebar ordering/navigation, mock-provider failure/recovery, browser login/session/logout, desktop/mobile layout |
 
