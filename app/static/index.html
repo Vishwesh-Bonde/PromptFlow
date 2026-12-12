@@ -46,6 +46,10 @@
         </nav>
 
         <div class="sidebar-footer">
+          <p id="account-label" class="account-label" hidden></p>
+          <button id="logout-button" class="sidebar-link" type="button" hidden>
+            Sign out
+          </button>
           <button id="about-button" class="sidebar-link" type="button">
             About PromptFlow
           </button>
@@ -141,6 +145,29 @@
     </div>
 
     <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+    <div id="auth-overlay" class="auth-overlay" hidden>
+      <form id="login-form" class="auth-card" aria-labelledby="auth-title">
+        <span class="brand-mark auth-mark" aria-hidden="true">PF</span>
+        <h2 id="auth-title">Sign in to PromptFlow</h2>
+        <p class="auth-copy">
+          Enter the access token configured for this PromptFlow server.
+        </p>
+        <label class="auth-label" for="auth-token">Access token</label>
+        <input
+          id="auth-token"
+          class="auth-input"
+          name="token"
+          type="password"
+          autocomplete="current-password"
+          required
+        />
+        <p id="login-error" class="auth-error" role="alert" aria-live="assertive"></p>
+        <button id="login-button" class="send-button auth-submit" type="submit">
+          Sign in
+        </button>
+      </form>
+    </div>
 
     <dialog id="about-dialog" class="about-dialog" aria-labelledby="about-title">
       <h2 id="about-title">About PromptFlow</h2>

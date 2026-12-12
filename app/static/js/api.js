@@ -1,6 +1,28 @@
 const JSON_HEADERS = {
   "Content-Type": "application/json",
 };
+const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const CSRF_STORAGE_KEY = "promptflow-csrf";
+let csrfToken = "";
+
+try {
+  csrfToken = globalThis.sessionStorage?.getItem(CSRF_STORAGE_KEY) || "";
+} catch {
+  csrfToken = "";
+}
+
+export function setCsrfToken(token) {
+  csrfToken = typeof token === "string" ? token : "";
+  try {
+    if (csrfToken) {
+      globalThis.sessionStorage?.setItem(CSRF_STORAGE_KEY, csrfToken);
+    } else {
+      globalThis.sessionStorage?.removeItem(CSRF_STORAGE_KEY);
+    }
+  } catch {
+    // Storage can be disabled; the in-memory token still works for this page.
+  }
+}
 
 async function parseResponseBody(response) {
   const contentType = response.headers.get("content-type") || "";
@@ -48,11 +70,20 @@ export class ApiError extends Error {
 }
 
 async function request(path, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  const headers = { ...JSON_HEADERS };
+  if (UNSAFE_METHODS.has(method) && csrfToken) {
+    headers["X-CSRF-Token"] = csrfToken;
+  }
+  Object.assign(headers, options.headers || {});
+
   let response;
   try {
     response = await fetch(path, {
-      headers: JSON_HEADERS,
+      credentials: "same-origin",
       ...options,
+      method,
+      headers,
     });
   } catch (error) {
     throw new ApiError("Could not reach the PromptFlow server.", { cause: error });
@@ -60,6 +91,13 @@ async function request(path, options = {}) {
 
   const body = await parseResponseBody(response);
   if (!response.ok) {
+    if (
+      response.status === 401 &&
+      path !== "/api/auth/login" &&
+      typeof globalThis.dispatchEvent === "function"
+    ) {
+      globalThis.dispatchEvent(new CustomEvent("promptflow:unauthorized"));
+    }
     throw new ApiError(
       errorMessageFromBody(body, `Request failed with status ${response.status}.`),
       { status: response.status, body },
@@ -70,6 +108,21 @@ async function request(path, options = {}) {
 
 export function getHealth() {
   return request("/api/health", { method: "GET" });
+}
+
+export function getAuthStatus() {
+  return request("/api/auth/status", { method: "GET" });
+}
+
+export function login(token) {
+  return request("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+}
+
+export function logout() {
+  return request("/api/auth/logout", { method: "POST" });
 }
 
 export function createConversation() {

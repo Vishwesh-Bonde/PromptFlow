@@ -59,6 +59,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Directory for the temporary SQLite database (managed by the caller)",
     )
+    parser.add_argument(
+        "--auth-token",
+        default=None,
+        help="Require this access token and serve the browser login flow",
+    )
     args = parser.parse_args()
     if args.fail_first_turn and args.failure_after_chunks is None:
         parser.error("--fail-first-turn requires --failure-after-chunks")
@@ -121,6 +126,11 @@ def main() -> None:
         checkpoint_interval_ms=100,
         provider_timeout_seconds=30.0,
         cancellation_timeout_seconds=5.0,
+        auth_required=args.auth_token is not None,
+        auth_tokens=(
+            {"e2e-owner": args.auth_token} if args.auth_token is not None else {}
+        ),
+        auth_cookie_secure=False,
     )
     provider = None
     if args.fail_first_turn:

@@ -2,12 +2,16 @@ import {
   ApiError,
   createClientInstructionId,
   createConversation,
+  getAuthStatus,
   getConversation,
   getHealth,
   getTaskSnapshot,
   listConversations,
+  login as apiLogin,
+  logout as apiLogout,
   postInstruction,
   sendConversationMessage,
+  setCsrfToken,
   stopTask,
 } from "./api.js";
 import { connectTaskEvents } from "./events.js";
@@ -38,6 +42,11 @@ let snapshotRequest = null;
 let conversationRequest = null;
 let hasConnectedOnce = false;
 const toastTimers = new Map();
+let authState = {
+  required: false,
+  authenticated: true,
+  userId: null,
+};
 
 function getRefs() {
   return {
@@ -51,6 +60,13 @@ function getRefs() {
     conversationListEmpty: document.getElementById("conversation-list-empty"),
     aboutButton: document.getElementById("about-button"),
     aboutDialog: document.getElementById("about-dialog"),
+    authOverlay: document.getElementById("auth-overlay"),
+    loginForm: document.getElementById("login-form"),
+    authToken: document.getElementById("auth-token"),
+    loginError: document.getElementById("login-error"),
+    loginButton: document.getElementById("login-button"),
+    logoutButton: document.getElementById("logout-button"),
+    accountLabel: document.getElementById("account-label"),
     providerBadge: document.getElementById("provider-badge"),
     conversationTitle: document.getElementById("conversation-title"),
     modelLabel: document.getElementById("model-label"),
@@ -155,6 +171,143 @@ function setSidebarOpen(open) {
     refs?.sidebarToggle?.focus();
   }
 }
+
+/* ------------------------------------------------------------------ *
+ * Authentication                                                       *
+ * ------------------------------------------------------------------ */
+
+function applyAuthStatus(status) {
+  authState = {
+    required: Boolean(status?.auth_required),
+    authenticated: Boolean(status?.authenticated),
+    userId: status?.user_id || null,
+  };
+  setCsrfToken(status?.csrf_token || "");
+  if (refs?.accountLabel) {
+    refs.accountLabel.hidden = !authState.required;
+    refs.accountLabel.textContent = authState.userId
+      ? `Signed in as ${authState.userId}`
+      : "";
+  }
+  if (refs?.logoutButton) {
+    refs.logoutButton.hidden = !authState.required;
+  }
+}
+
+function showLogin(message = "") {
+  closeEventStream();
+  if (refs?.authOverlay) {
+    refs.authOverlay.hidden = false;
+  }
+  if (refs?.appShell) {
+    refs.appShell.hidden = true;
+  }
+  if (refs?.loginError) {
+    refs.loginError.textContent = message;
+  }
+  if (refs?.loginButton) {
+    refs.loginButton.disabled = false;
+  }
+  window.setTimeout(() => refs?.authToken?.focus(), 0);
+}
+
+function hideLogin() {
+  if (refs?.authOverlay) {
+    refs.authOverlay.hidden = true;
+  }
+  if (refs?.appShell) {
+    refs.appShell.hidden = false;
+  }
+  if (refs?.authToken) {
+    refs.authToken.value = "";
+  }
+}
+
+async function ensureAuthenticated() {
+  try {
+    const status = await getAuthStatus();
+    applyAuthStatus(status);
+    if (authState.required && !authState.authenticated) {
+      showLogin();
+      return false;
+    }
+    hideLogin();
+    return true;
+  } catch {
+    // Let the normal bootstrap path report an unreachable server.
+    hideLogin();
+    return true;
+  }
+}
+
+async function handleLogin(event) {
+  event.preventDefault();
+  const token = refs?.authToken?.value || "";
+  if (!token) {
+    if (refs?.loginError) {
+      refs.loginError.textContent = "Enter the access token.";
+    }
+    return;
+  }
+  if (refs?.loginButton) {
+    refs.loginButton.disabled = true;
+    refs.loginButton.textContent = "Signing in…";
+  }
+  if (refs?.loginError) {
+    refs.loginError.textContent = "";
+  }
+  try {
+    const status = await apiLogin(token);
+    applyAuthStatus(status);
+    hideLogin();
+    await bootstrap();
+  } catch (error) {
+    if (refs?.loginError) {
+      refs.loginError.textContent =
+        error instanceof ApiError && error.status === 401
+          ? "That access token was not accepted."
+          : error instanceof Error
+            ? error.message
+            : "Could not sign in.";
+    }
+  } finally {
+    if (refs?.loginButton) {
+      refs.loginButton.disabled = false;
+      refs.loginButton.textContent = "Sign in";
+    }
+  }
+}
+
+async function handleLogout() {
+  try {
+    await apiLogout();
+  } catch (error) {
+    if (!(error instanceof ApiError && error.status === 401)) {
+      notify(
+        "warn",
+        error instanceof Error ? error.message : "Could not sign out cleanly.",
+      );
+    }
+  } finally {
+    setCsrfToken("");
+    authState = { required: true, authenticated: false, userId: null };
+    closeEventStream();
+    resetConversationView();
+    state.conversations = [];
+    render(refs);
+    showLogin("You have been signed out.");
+  }
+}
+
+function handleUnauthorized() {
+  if (authState.required && !refs?.authOverlay?.hidden) {
+    return;
+  }
+  setCsrfToken("");
+  authState = { required: true, authenticated: false, userId: null };
+  showLogin("Your session expired. Sign in again.");
+}
+
 
 /* ------------------------------------------------------------------ *
  * Conversation loading                                                 *
@@ -880,6 +1033,16 @@ function bindEvents() {
       dismissToast(dismiss.dataset.dismissId);
     }
   });
+
+  refs.loginForm?.addEventListener("submit", (event) => {
+    void handleLogin(event);
+  });
+
+  refs.logoutButton?.addEventListener("click", () => {
+    void handleLogout();
+  });
+
+  globalThis.addEventListener("promptflow:unauthorized", handleUnauthorized);
 }
 
 async function bootstrap() {
@@ -903,5 +1066,9 @@ async function bootstrap() {
 export async function initApp() {
   refs = getRefs();
   bindEvents();
+  if (!(await ensureAuthenticated())) {
+    render(refs);
+    return;
+  }
   await bootstrap();
 }

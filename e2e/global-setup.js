@@ -4,6 +4,8 @@ const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
 
+const { AUTH_PORT, AUTH_TOKEN } = require("./auth-config");
+
 const ROOT = path.resolve(__dirname, "..");
 const TMP_ROOT = path.join(__dirname, ".tmp");
 const PYTHON =
@@ -132,20 +134,16 @@ function removeTemporaryData() {
 }
 
 module.exports = async () => {
-  if (PORT === FAILURE_PORT) {
-    throw new Error(
-      "E2E_PORT and E2E_FAILURE_PORT must be different TCP ports.",
-    );
+  const ports = [PORT, FAILURE_PORT, AUTH_PORT];
+  if (new Set(ports).size !== ports.length) {
+    throw new Error("E2E server ports must all be different.");
   }
-  if (await isPortOpen(PORT)) {
-    throw new Error(
-      `Port ${PORT} is already in use; stop the process before running browser tests.`,
-    );
-  }
-  if (await isPortOpen(FAILURE_PORT)) {
-    throw new Error(
-      `Port ${FAILURE_PORT} is already in use; stop the process before running browser tests.`,
-    );
+  for (const port of ports) {
+    if (await isPortOpen(port)) {
+      throw new Error(
+        `Port ${port} is already in use; stop the process before running browser tests.`,
+      );
+    }
   }
 
   removeTemporaryData();
@@ -169,6 +167,16 @@ module.exports = async () => {
       "--failure-after-chunks",
       "2",
       "--fail-first-turn",
+    ]),
+    startServer("auth", AUTH_PORT, [
+      "--stream-delay-ms",
+      "20",
+      "--chunk-chars",
+      "10",
+      "--initial-delay-ms",
+      "0",
+      "--auth-token",
+      AUTH_TOKEN,
     ]),
   ];
 
