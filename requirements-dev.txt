@@ -3,7 +3,7 @@
 
 pytest==9.2.0
 pytest-cov==7.0.0
-httpx==0.28.1
+httpx==0.29.0
 anyio==4.15.1
 ruff==0.14.6
 pip-audit==2.10.0
